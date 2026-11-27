@@ -22,6 +22,8 @@ Start in reading mode, with the document taking center stage. Browse nearby Mark
 
 Open a file with `Ctrl+O`, drop it into the window, or pass its path on the command line. Recent files and folders are a click away in the File menu.
 
+When no document is open, use **New document** at the bottom of the left sidebar to start writing (`Ctrl+N` also works).
+
 ### Diagrams you can actually explore
 
 Mermaid diagrams render locally as SVG. Zoom into the details, fit the whole flow, or expand the diagram for a closer look. Switch between moving the diagram and selecting its labels—copying text stays useful even inside a chart.

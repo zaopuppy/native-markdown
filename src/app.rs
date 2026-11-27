@@ -2953,6 +2953,21 @@ impl NativeMarkdownApp {
             .bg(rgb(self.palette().surface))
             .child(header)
             .child(body)
+            .when(self.document.is_empty(), |panel| {
+                panel.child(
+                    div().flex_none().p_2().child(
+                        Button::new("tree-new-document")
+                            .debug_selector(|| "tree-new-document".into())
+                            .label("New document")
+                            .icon(tool_icon(r#"<path d="M14 2H5a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9zM14 2v7h7M8 15h8m-4-4v8"/>"#))
+                            .small()
+                            .w_full()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.on_new(&NewDocument, window, cx)
+                            })),
+                    ),
+                )
+            })
     }
 
     fn outline_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
