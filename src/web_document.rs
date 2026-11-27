@@ -155,7 +155,7 @@ impl Resources {
             .add_tag_attributes("div", &["data-source-start", "data-source-end"])
             .add_tag_attributes("td", &["colspan", "rowspan"])
             .add_tag_attributes("th", &["colspan", "rowspan"])
-            .add_generic_attributes(&["class"])
+            .add_generic_attributes(&["class", "style"])
             .url_schemes(["http", "https", "mailto"].into_iter().collect())
             .clean(&output)
             .to_string();
@@ -455,6 +455,19 @@ mod tests {
         assert!(html.contains("Merged"));
         assert!(!html.contains("onclick"));
         assert!(!html.contains("iframe"));
+    }
+
+    #[test]
+    fn inline_styles_survive_without_executable_html() {
+        let html = Resources::default().render(
+            "<span style=\"color: red; --label: 'MixedCase'; letter-spacing: 2px\" onclick=\"alert(1)\">xxx</span>",
+            None,
+        );
+        assert!(
+            html.contains("style=\"color: red; --label: 'MixedCase'; letter-spacing: 2px\""),
+            "{html}"
+        );
+        assert!(!html.contains("onclick"));
     }
 
     #[test]

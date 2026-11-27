@@ -43,11 +43,13 @@ repo = Path(__file__).resolve().parents[1]
 with socket.socket() as listener:
     listener.bind(('127.0.0.1', 0))
     port = listener.getsockname()[1]
-with tempfile.TemporaryDirectory(prefix='markdown-web-test-') as directory:
+with tempfile.TemporaryDirectory(prefix='markdown-web-test-', dir=repo/'tmp') as directory:
     fixture = Path(directory) / 'acceptance.md'
     fixture.write_text('''# Browser reading acceptance
 
 正文可以选择复制，English selectable text.
+
+<span style="color: red; letter-spacing: 2px; --label: 'MixedCase'" onclick="window.pwned=true">Styled <em>words</em></span>
 
 > A quiet quotation.
 >
@@ -113,6 +115,16 @@ Text after broken Mermaid.
             assert page.locator('img[src^="file:"]').count() == 0
             assert page.evaluate('window.pwned') is None
             assert page.locator('[href^="javascript:"],script:not([src]),iframe,object').count() == 0
+            styled = page.locator('#document span[style]').filter(has_text='Styled words')
+            assert styled.evaluate('(e)=>getComputedStyle(e).color') == 'rgb(255, 0, 0)'
+            assert styled.evaluate('(e)=>getComputedStyle(e).letterSpacing') == '2px'
+            assert styled.evaluate('(e)=>e.style.getPropertyValue("--label").trim()') == "'MixedCase'"
+            original_html = page.evaluate('fetch("/document").then(r=>r.text())')
+            page.evaluate('html=>readerSetDocument(html.replace("color: red", "color: blue"),false)', original_html)
+            assert styled.evaluate('(e)=>getComputedStyle(e).color') == 'rgb(0, 0, 255)'
+            assert styled.locator('em').inner_text() == 'words'
+            page.evaluate('html=>readerSetDocument(html,true)', original_html)
+            assert styled.evaluate('(e)=>getComputedStyle(e).color') == 'rgb(255, 0, 0)'
             assert page.evaluate('fetch("/../../Cargo.toml").then(r=>r.status)') == 404
             assert page.evaluate('fetch("/image/0/0").then(r=>r.status)') == 404
             # Bring both diagrams into the lazy render range.

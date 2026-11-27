@@ -111,7 +111,7 @@ With the file tree focused, use `Up` / `Down` to move, `Left` / `Right` to colla
 
 Your documents stay ordinary UTF-8 Markdown files. Mermaid, math, and code highlighting use bundled assets and work without a CDN.
 
-- Markdown HTML is sanitized. Scripts, iframes, external diagram resources, and runtime Mermaid configuration are blocked.
+- Markdown HTML supports inline `style` attributes. Scripts, event handlers, embedded stylesheets, iframes, external diagram resources, and runtime Mermaid configuration are blocked.
 - Local images and Markdown document links must stay within the active document directory. Remote images are disabled.
 - Recent history holds up to **20 files and 20 explicitly opened folders**. It loads once at startup; displaying the list never scans directories or checks recorded paths.
 

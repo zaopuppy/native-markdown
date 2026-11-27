@@ -111,7 +111,7 @@ cargo build --release --locked
 
 文档始终是普通的 UTF-8 Markdown 文件。Mermaid、数学公式和代码高亮使用内置资源，无需连接 CDN。
 
-- Markdown 中的 HTML 会经过清洗，脚本、iframe、外部图表资源与 Mermaid 运行时配置会被阻止。
+- Markdown 中的 HTML 支持行内 `style` 属性；脚本、事件属性、内嵌样式表、iframe、外部图表资源与 Mermaid 运行时配置仍会被阻止。
 - 本地图片和 Markdown 文档链接限制在当前文档目录内，远程图片禁用。
 - 最近记录分别保留最多 **20 个文件、20 个显式打开的文件夹**。启动只读取一次，展示列表不会扫描目录或检查历史路径。
 

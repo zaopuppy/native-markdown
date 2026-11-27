@@ -193,6 +193,32 @@ fn external_url(value: &str) -> Option<Url> {
     })
 }
 
+fn styled_inline(body: String, style: &str) -> String {
+    if style.trim().is_empty() || body.trim().is_empty() {
+        return body;
+    }
+    // Only copy the style attribute, never producer event handlers or other HTML.
+    let style = style
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<span style=\"{style}\">{body}</span>")
+}
+
+fn markdown_style_marker(declaration: &str) -> Option<&'static str> {
+    let (name, value) = declaration.split_once(':')?;
+    let value = value.trim();
+    match name.trim() {
+        "font-weight" if value == "bold" || value.parse::<u16>().is_ok_and(|w| w >= 600) => {
+            Some("**")
+        }
+        "font-style" if value == "italic" => Some("*"),
+        "text-decoration" | "text-decoration-line" if value == "line-through" => Some("~~"),
+        _ => None,
+    }
+}
+
 fn convert_table(handlers: &dyn Handlers, node: &htmd::node::Node<'_>) -> String {
     fn rows(
         handlers: &dyn Handlers,
@@ -377,33 +403,56 @@ impl Import {
                         let style = element
                             .node
                             .attr("style")
-                            .map(|s| s.to_ascii_lowercase())
+                            .map(|s| s.to_string())
                             .unwrap_or_default();
-                        for declaration in style.split(';') {
-                            let Some((name, value)) = declaration.split_once(':') else {
-                                continue;
-                            };
-                            let value = value.trim();
-                            let marker = match name.trim() {
-                                "font-weight"
-                                    if value == "bold"
-                                        || value.parse::<u16>().is_ok_and(|w| w >= 600) =>
-                                {
-                                    "**"
-                                }
-                                "font-style" if value == "italic" => "*",
-                                "text-decoration" | "text-decoration-line"
-                                    if value.contains("line-through") =>
-                                {
-                                    "~~"
-                                }
-                                _ => continue,
-                            };
+                        let lower = style.to_ascii_lowercase();
+                        let declarations: Vec<_> =
+                            lower.split(';').filter(|s| !s.trim().is_empty()).collect();
+                        // Preserve the complete CSS when Markdown cannot express it. Do not
+                        // lowercase CSS values (font names, variables and URLs are case-sensitive).
+                        if declarations
+                            .iter()
+                            .any(|s| markdown_style_marker(s).is_none())
+                        {
+                            return Some(styled_inline(body, &style).into());
+                        }
+                        for declaration in declarations {
+                            let marker = markdown_style_marker(declaration).unwrap();
                             if !body.trim().is_empty() {
                                 body = format!("{marker}{}{marker}", body.trim());
                             }
                         }
                         Some(body.into())
+                    },
+                )
+                .add_handler(
+                    vec![
+                        "strong", "b", "em", "i", "s", "strike", "del", "u", "mark", "small",
+                        "sub", "sup",
+                    ],
+                    |handlers: &dyn Handlers, element: &Element| {
+                        let mut result = match element.tag {
+                            "u" | "mark" | "small" | "sub" | "sup" => {
+                                let body = handlers
+                                    .walk_children(element.node, element.context)
+                                    .content;
+                                format!("<{}>{body}</{}>", element.tag, element.tag).into()
+                            }
+                            "s" | "strike" | "del" => {
+                                let body = handlers
+                                    .walk_children(element.node, element.context)
+                                    .content;
+                                if body.trim().is_empty() {
+                                    return Some(body.into());
+                                }
+                                format!("~~{}~~", body.trim()).into()
+                            }
+                            _ => handlers.fallback(element)?,
+                        };
+                        if let Some(style) = element.node.attr("style") {
+                            result.content = styled_inline(result.content, &style);
+                        }
+                        Some(result)
                     },
                 )
                 .add_handler(
@@ -1206,6 +1255,63 @@ mod tests {
         Snapshot {
             html: Some(value.into()),
             ..Default::default()
+        }
+    }
+    #[test]
+    fn pasted_inline_styles_survive_conversion_and_rendering() {
+        let import = Import::prepare(html(
+            r#"<p><span style="color: red; font-family: 'MixedCase'; font-weight: bold" onclick="alert(1)">red <em>words</em></span> <strong style="background-color: yellow">highlight</strong></p><script>alert(1)</script>"#,
+        ));
+        assert!(
+            import.markdown.contains("color: red"),
+            "{}",
+            import.markdown
+        );
+        assert!(import.markdown.contains("MixedCase"), "{}", import.markdown);
+        assert!(!import.markdown.contains("onclick"));
+        assert!(!import.markdown.contains("<script"));
+        #[cfg(windows)]
+        {
+            let rendered = crate::web_document::Resources::default().render(&import.markdown, None);
+            assert!(rendered.contains("color: red"), "{rendered}");
+            assert!(rendered.contains("background-color: yellow"), "{rendered}");
+            assert!(rendered.contains("<em>words</em>"), "{rendered}");
+            assert!(
+                rendered.contains("<strong>highlight</strong>"),
+                "{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn pasted_markdown_styles_still_use_markdown() {
+        let import = Import::prepare(html(
+            r#"<span style="font-weight: bold; font-style: italic; text-decoration: line-through">words</span>"#,
+        ));
+        assert!(import.markdown.contains("words"));
+        assert!(!import.markdown.contains("<span"), "{}", import.markdown);
+        assert!(import.markdown.contains("**"));
+        assert!(import.markdown.contains("~~"));
+    }
+
+    #[test]
+    fn pasted_styles_escape_attributes_and_keep_inline_html_semantics() {
+        let import = Import::prepare(html(
+            r#"<p>before <u style="font-family: &quot;Mixed;Case&quot;; color: red" onclick="alert(1)">underlined</u> <sup style="color: blue">2</sup> after</p>"#,
+        ));
+        assert!(!import.markdown.contains("onclick"), "{}", import.markdown);
+        assert!(
+            import.markdown.contains("&quot;Mixed;Case&quot;"),
+            "{}",
+            import.markdown
+        );
+        #[cfg(windows)]
+        {
+            let rendered = crate::web_document::Resources::default().render(&import.markdown, None);
+            assert!(rendered.contains("<u>underlined</u>"), "{rendered}");
+            assert!(rendered.contains("<sup>2</sup>"), "{rendered}");
+            assert!(rendered.contains("color: red"), "{rendered}");
+            assert!(rendered.contains("color: blue"), "{rendered}");
         }
     }
     fn finish(snapshot: Snapshot, path: &Path) -> Finished {

@@ -254,7 +254,7 @@ window.readerSetDocument = async function(html, reset = false) {
   const current=++revision,began=performance.now();
   if(html!==null) {
     const template=document.createElement('template');
-    template.innerHTML=DOMPurify.sanitize(html,{FORBID_TAGS:['style','script','iframe','object','form','input'],FORBID_ATTR:['style','id','name']});
+    template.innerHTML=DOMPurify.sanitize(html,{FORBID_TAGS:['style','script','iframe','object','form','input'],FORBID_ATTR:['id','name']});
     reconcileDocument(template.content,reset);
   } else documentBlocks().forEach(block=>block.readerHTML=block.innerHTML);
   root.querySelectorAll('img').forEach(img=>{if(img.loading!=='lazy')img.loading='lazy';if(img.decoding!=='async')img.decoding='async';});

@@ -57,7 +57,7 @@ PoC 的真实 WebView2 自动化已验证内联 SVG（不是 `<img>`）、中文
 - Windows 必须在 GPUI 初始化前设置 `GPUI_DISABLE_DIRECT_COMPOSITION=true`，否则 DOM 已渲染但主窗口看起来是空白。实际窗口已复现并验证修复。原生菜单、窄窗口浮层和对话框出现时暂时隐藏 WebView，关闭后恢复，避免子 HWND 遮挡菜单。首次 WebView ready 后重试文件树扫描；原生查找快捷键显式转移系统焦点。
 - 离线库固定为 Mermaid **12.3.0**、KaTeX **0.19.1**、highlight.js **11.12.0**、DOMPurify **3.4.18**。`scripts/fetch-web-assets.py` 从 npm 拉取指定版本、校验包完整性与既有锁值，只复制允许的文件；许可证和逐文件 SHA256 在 `assets/web/vendor/manifest.json` 旁。普通构建不下载这些资源。
 
-不可信 HTML 经 ammonia 清洗；后续文档替换再经 DOMPurify。SVG 使用 strict、安全 SVG 配置及再次清洗，去除事件、外链、image、a、foreignObject，且不绑定图表事件。禁用文档 Mermaid 配置、click 功能和不可信 HTML 标签；最多 64 图、每图 256 KiB、1500 条边。KaTeX trust=false。CSP 禁止外部网络、frame、object、base 和表单提交，资源带 nosniff；禁止新窗口、下载和权限请求。调试端口仅在显式设置测试环境变量时开启，日常运行不开端口。WebView2 本身仍需由系统及时更新。
+不可信 HTML 经 ammonia 清洗；后续文档替换再经 DOMPurify。2026-11-27 起两层均保留 HTML 的 `style` 属性，不增加 CSS 属性白名单；首次显示和后续刷新使用同一规则。继续过滤脚本、事件属性、`<style>` 与外部样式表，CSP 仍限制资源加载。富文本粘贴对常见行内标签保留 Markdown 无法表达的内联样式，详见 [粘贴说明](clipboard-import.md)。SVG 使用 strict、安全 SVG 配置及再次清洗，去除事件、外链、image、a、foreignObject，且不绑定图表事件。禁用文档 Mermaid 配置、click 功能和不可信 HTML 标签；最多 64 图、每图 256 KiB、1500 条边。KaTeX trust=false。CSP 禁止外部网络、frame、object、base 和表单提交，资源带 nosniff；禁止新窗口、下载和权限请求。调试端口仅在显式设置测试环境变量时开启，日常运行不开端口。WebView2 本身仍需由系统及时更新。
 
 ## 最终清理（用户确认统一技术栈后）
 
