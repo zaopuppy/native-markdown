@@ -107,6 +107,7 @@ Launch without a path for the welcome screen. Running the app requires no Node r
 | --- | --- |
 | New / Open | `Ctrl+N` / `Ctrl+O` |
 | Quick open in folder | `Ctrl+P` |
+| Back / Forward | `Alt+Left` / `Alt+Right` |
 | Save / Save As | `Ctrl+S` / `Ctrl+Shift+S` |
 | Find | `Ctrl+F` |
 | Next / previous match, with Find focused | `Enter` / `Shift+Enter` |
@@ -117,6 +118,8 @@ Launch without a path for the welcome screen. Running the app requires no Node r
 Use `Ctrl+mouse-wheel` over the source editor or reading pane to zoom the document; inside a diagram, it zooms that diagram independently. Leave **Pan** off to select inline diagram text. In the expanded viewer, choose **Select text** to copy labels and press `Esc` to return. Click a local image to open its viewer.
 
 With the file tree focused, use `Up` / `Down` to move, `Left` / `Right` to collapse or expand, and `Enter` to open a file.
+
+Use the toolbar arrows, `Alt+Left` / `Alt+Right`, or mouse back/forward buttons to retrace document opens, outline jumps and heading links. Navigation restores the reading/source position and section Focus while keeping the current viewing mode and folder root. Unsaved changes prompt before leaving a document; Cancel leaves the history unchanged. History holds up to 100 entries in memory for this window and is cleared on restart. A new navigation after going back replaces the forward branch; unavailable files are skipped with an error. The file tree always excludes hidden/system paths and common heavy directories; quick open retains its separate **包含忽略目录** option.
 
 The sidebar Refresh button refreshes the folder contents and reloads the current Markdown file from disk while keeping the current viewing mode. Unsaved edits prompt you to save, discard, or cancel reloading; a read failure keeps the current document. Untitled documents are left untouched.
 

@@ -211,12 +211,19 @@ enum DocumentAction {
     OpenDialog,
     OpenPath(PathBuf),
     OpenTreePath(PathBuf),
+    Navigate(usize),
     Reload,
     Recover,
     CloseWindow,
 }
 
 pub struct NativeMarkdownApp {
+    navigation: Vec<NavigationEntry>,
+    navigation_index: usize,
+    navigation_serial: u64,
+    preview_position: f64,
+    preview_anchor: Option<(usize, f64)>,
+    navigation_restore: Option<f64>,
     #[cfg(windows)]
     web_preview: Option<Rc<std::cell::RefCell<crate::web_preview::WebPreview>>>,
     #[cfg(windows)]
@@ -290,7 +297,151 @@ pub struct NativeMarkdownApp {
     _subscriptions: Vec<Subscription>,
 }
 
+#[derive(Clone)]
+struct NavigationEntry {
+    path: PathBuf,
+    preview_y: f64,
+    preview_anchor: Option<(usize, f64)>,
+    source_offset: gpui::Point<gpui::Pixels>,
+    focus: Option<(String, usize)>,
+    heading: Option<(String, usize)>,
+    outline_mode: OutlineMode,
+}
+
 impl NativeMarkdownApp {
+    fn navigation_heading(&self, index: usize) -> Option<(String, usize)> {
+        let title = self.outline.get(index)?.title.clone();
+        let occurrence = self.outline[..index]
+            .iter()
+            .filter(|heading| heading.title == title)
+            .count();
+        Some((title, occurrence))
+    }
+
+    fn resolve_navigation_heading(&self, target: &(String, usize)) -> Option<usize> {
+        self.outline
+            .iter()
+            .enumerate()
+            .filter(|(_, heading)| heading.title == target.0)
+            .nth(target.1)
+            .map(|(index, _)| index)
+    }
+
+    fn navigation_entry(&self, cx: &App) -> Option<NavigationEntry> {
+        Some(NavigationEntry {
+            path: self.document.path.clone()?,
+            preview_y: self.preview_position,
+            preview_anchor: self.preview_anchor,
+            source_offset: self.editor.read(cx).scroll_offset(),
+            outline_mode: self.outline_mode,
+            focus: self
+                .focused_section
+                .and_then(|index| {
+                    markdown::sections(&self.preview_markdown, &self.outline)
+                        .get(index)
+                        .and_then(|section| section.heading_index)
+                })
+                .and_then(|index| self.navigation_heading(index)),
+            heading: self
+                .selected_heading
+                .and_then(|index| self.navigation_heading(index)),
+        })
+    }
+
+    fn capture_navigation(&mut self, cx: &App) {
+        if let Some(entry) = self.navigation_entry(cx) {
+            if self.navigation.is_empty() {
+                self.navigation.push(entry);
+                self.navigation_index = 0;
+            } else if self.navigation[self.navigation_index].path == entry.path {
+                self.navigation[self.navigation_index] = entry;
+            }
+        }
+    }
+
+    fn push_navigation(&mut self, cx: &App) {
+        self.navigation_serial = self.navigation_serial.wrapping_add(1);
+        self.navigation_restore = None;
+        let Some(entry) = self.navigation_entry(cx) else {
+            return;
+        };
+        if self
+            .navigation
+            .get(self.navigation_index)
+            .is_some_and(|current| {
+                current.path == entry.path
+                    && current.heading == entry.heading
+                    && current.focus == entry.focus
+            })
+        {
+            return;
+        }
+        self.navigation.truncate(self.navigation_index + 1);
+        self.navigation.push(entry);
+        if self.navigation.len() > 100 {
+            self.navigation.remove(0);
+        }
+        self.navigation_index = self.navigation.len() - 1;
+    }
+
+    fn navigate(&mut self, backward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_in_flight || self.settings_open || self.picker.is_some() {
+            return;
+        }
+        self.capture_navigation(cx);
+        let index = self.navigation_index as isize + if backward { -1 } else { 1 };
+        if index >= 0 && (index as usize) < self.navigation.len() {
+            self.request_document_action(DocumentAction::Navigate(index as usize), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn restore_navigation(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.navigation.get(index).cloned() else {
+            return;
+        };
+        let mode = self.view_mode;
+        if self.document.path.as_ref() != Some(&entry.path) {
+            match Document::open(entry.path.clone()) {
+                Ok(document) => self.replace_document(document, window, cx),
+                Err(error) => {
+                    self.set_notice(format!("Could not open navigation target: {error}"), true);
+                    let next = index as isize + if index < self.navigation_index { -1 } else { 1 };
+                    if next >= 0 && (next as usize) < self.navigation.len() {
+                        self.restore_navigation(next as usize, window, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.view_mode = mode;
+        self.outline_mode = entry.outline_mode;
+        self.navigation_index = index;
+        self.selected_heading = entry
+            .heading
+            .as_ref()
+            .and_then(|target| self.resolve_navigation_heading(target));
+        self.focused_section = entry
+            .focus
+            .as_ref()
+            .and_then(|target| self.resolve_navigation_heading(target))
+            .and_then(|heading| {
+                markdown::sections(&self.preview_markdown, &self.outline)
+                    .iter()
+                    .position(|section| section.heading_index == Some(heading))
+            });
+        self.preview_position = entry.preview_y;
+        self.preview_anchor = entry.preview_anchor;
+        self.navigation_restore = Some(entry.preview_y);
+        self.navigation_serial = self.navigation_serial.wrapping_add(1);
+        self.reading_heading = None;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_scroll_offset(entry.source_offset, cx)
+        });
+        cx.notify();
+    }
+
     fn state_button(&self, button: Button, selected: bool) -> Button {
         button
             .ghost()
@@ -742,6 +893,9 @@ impl NativeMarkdownApp {
             view.update(source, self.document.path.as_deref(), offset, serde_json::json!({
                 "markdownDialect":self.markdown_dialect.id(), "preserveLineBreaks":self.preserve_line_breaks,
                 "zoom":self.zoom.factor(), "heading":heading, "navigation":self.outline_jump_request,
+                "historyRevision":self.outline_revision,
+                "historyRestore":{"serial":self.navigation_serial,"y":self.navigation_restore},
+                "historyAnchor":self.preview_anchor.map(|(start,top)| serde_json::json!({"start":start,"top":top})),
                 "query":if self.search_open { self.search_query.as_str() } else { "" }, "occurrence":self.active_hit.saturating_sub(preceding), "searchRequest":self.search_request,
                 "theme":self.appearance.reader_settings(),
                 "readingWidth":self.reading_width,"widthFollowsZoom":self.reading_width_follows_zoom,
@@ -815,6 +969,55 @@ impl NativeMarkdownApp {
             return;
         };
         match value["kind"].as_str() {
+            Some("navigation-position")
+                if value["revision"].as_u64() == Some(self.outline_revision)
+                    && value["base"].as_u64() == Some(self.preview_offset() as u64) =>
+            {
+                if let Some(preview_y) = value["y"]
+                    .as_f64()
+                    .filter(|position| position.is_finite() && *position >= 0.0)
+                {
+                    self.preview_position = preview_y;
+                    self.preview_anchor = value["start"]
+                        .as_u64()
+                        .and_then(|start| usize::try_from(start).ok())
+                        .zip(value["top"].as_f64().filter(|top| top.is_finite()));
+                }
+            }
+            Some("navigate") => {
+                self.navigate(value["backward"].as_bool().unwrap_or(true), window, cx)
+            }
+            Some("anchor")
+                if !self.dialog_in_flight
+                    && value["revision"].as_u64() == Some(self.outline_revision)
+                    && value["base"].as_u64() == Some(self.preview_offset() as u64) =>
+            {
+                if let Some(heading) = value["heading"]
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .and_then(|index| {
+                        self.outline
+                            .iter()
+                            .position(|heading| {
+                                heading.offset >= value["base"].as_u64().unwrap_or(0) as usize
+                            })
+                            .map(|base| index + base)
+                    })
+                    .filter(|index| *index < self.outline.len())
+                {
+                    self.capture_navigation(cx);
+                    self.selected_heading = Some(heading);
+                    self.outline_jump_request = self.outline_jump_request.wrapping_add(1);
+                    if self.outline_mode == OutlineMode::Focus {
+                        if let Some(view) = &self.web_preview {
+                            view.borrow()
+                                .eval(&format!("window.readerNavigate?.({})", value["heading"]));
+                        }
+                    }
+                    self.push_navigation(cx);
+                    cx.notify();
+                }
+            }
             Some("outline-position")
                 if self.view_mode != ViewMode::Source
                     && self
@@ -892,7 +1095,7 @@ impl NativeMarkdownApp {
                     .as_str()
                     .and_then(|id| self.web_preview.as_ref()?.borrow().link_target(id));
                 if let Some(path) = path {
-                    self.request_document_action(DocumentAction::OpenPath(path), window, cx);
+                    self.request_document_action(DocumentAction::OpenTreePath(path), window, cx);
                 }
             }
             Some("shortcut") => {
@@ -1188,6 +1391,12 @@ impl NativeMarkdownApp {
             }
         }
         let mut app = Self {
+            navigation: Vec::new(),
+            navigation_index: 0,
+            navigation_serial: 0,
+            preview_position: 0.0,
+            preview_anchor: None,
+            navigation_restore: None,
             #[cfg(windows)]
             web_preview: None,
             #[cfg(windows)]
@@ -1460,11 +1669,10 @@ impl NativeMarkdownApp {
 
     fn load_tree_directory(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let request = self.file_tree.begin_load(&path);
-        let show_hidden = self.file_tree.show_hidden();
         let scan_path = path.clone();
         let scan = cx
             .background_executor()
-            .spawn(async move { file_tree::scan_directory(&scan_path, show_hidden) });
+            .spawn(async move { file_tree::scan_directory(&scan_path, false) });
         let app = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -1633,7 +1841,11 @@ impl NativeMarkdownApp {
         cx: &mut Context<Self>,
     ) {
         self.cancel_paste();
+        self.preview_position = 0.0;
+        self.preview_anchor = None;
+        self.navigation_restore = None;
         self.document = document;
+        self.file_tree.set_selected(self.document.path.clone());
         self.last_path.clone_from(&self.document.path);
 
         self.focused_section = None;
@@ -1668,6 +1880,11 @@ impl NativeMarkdownApp {
             return;
         }
         if self.dialog_in_flight {
+            return;
+        }
+        if matches!(&action, DocumentAction::Navigate(index) if self.navigation.get(*index).is_some_and(|entry| self.document.path.as_ref() == Some(&entry.path)))
+        {
+            self.perform_document_action(action, window, cx);
             return;
         }
         if !self.document.is_dirty() {
@@ -1714,6 +1931,7 @@ impl NativeMarkdownApp {
         cx: &mut Context<Self>,
     ) {
         match action {
+            DocumentAction::Navigate(index) => self.restore_navigation(index, window, cx),
             DocumentAction::New => {
                 Document::clear_recovery();
                 self.replace_document(Document::new_document(), window, cx);
@@ -1781,6 +1999,7 @@ impl NativeMarkdownApp {
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture_navigation(cx);
         match Document::open(path) {
             Ok(document) => {
                 Document::clear_recovery();
@@ -1788,6 +2007,7 @@ impl NativeMarkdownApp {
                 self.reset_tree_to_document(window, cx);
                 self.set_notice("Document opened", false);
                 self.remember_current_file();
+                self.push_navigation(cx);
             }
             Err(error) => self.set_notice(format!("Could not open document: {error}"), true),
         }
@@ -1798,6 +2018,7 @@ impl NativeMarkdownApp {
             return;
         }
         let view_mode = self.view_mode;
+        self.capture_navigation(cx);
         match Document::open(path) {
             Ok(document) => {
                 Document::clear_recovery();
@@ -1805,6 +2026,7 @@ impl NativeMarkdownApp {
                 self.view_mode = view_mode;
                 self.set_notice("Document opened", false);
                 self.remember_current_file();
+                self.push_navigation(cx);
             }
             Err(error) => self.set_notice(format!("Could not open document: {error}"), true),
         }
@@ -2555,6 +2777,14 @@ impl NativeMarkdownApp {
             .border_color(rgb(self.palette().border))
             .bg(rgb(self.palette().surface))
             .child(file_menu)
+            .child(tool_button("navigate-back", "Back (Alt+Left)", r#"<path d="m14 6-6 6 6 6"/>"#)
+                .disabled(self.navigation.is_empty() || self.navigation_index == 0)
+                .debug_selector(|| "navigate-back".into())
+                .on_click(cx.listener(|this, _, window, cx| this.navigate(true, window, cx))))
+            .child(tool_button("navigate-forward", "Forward (Alt+Right)", r#"<path d="m10 6 6 6-6 6"/>"#)
+                .disabled(self.navigation_index + 1 >= self.navigation.len())
+                .debug_selector(|| "navigate-forward".into())
+                .on_click(cx.listener(|this, _, window, cx| this.navigate(false, window, cx))))
             .child(
                 self.state_button(
                     tool_button(
@@ -2817,21 +3047,6 @@ impl NativeMarkdownApp {
                                 }),
                             )
                             .map(|button| sidebar_hint::trigger(button, "Choose a folder as root", hint_bounds.clone())),
-                    )
-                    .child(
-                        self.state_button(
-                            Button::new("tree-show-hidden").label("Hidden").small(),
-                            self.file_tree.show_hidden(),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let show = !this.file_tree.show_hidden();
-                            let paths = this.file_tree.set_show_hidden(show);
-                            for path in paths {
-                                this.load_tree_directory(path, window, cx);
-                            }
-                            cx.notify();
-                        }))
-                        .map(|button| sidebar_hint::trigger(button, "Show hidden, system, and heavy folders", hint_bounds.clone())),
                     ),
             )
             .when(active_not_shown, |view| {
@@ -3221,8 +3436,10 @@ impl NativeMarkdownApp {
                             self.focused_section.is_none() && active_heading.is_none(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.capture_navigation(cx);
                             this.focused_section = None;
                             this.selected_heading = None;
+                            this.push_navigation(cx);
                             cx.notify();
                         })),
                     ),
@@ -3255,6 +3472,7 @@ impl NativeMarkdownApp {
                     .pr_2()
                     .selected(active_heading == Some(heading_index))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.capture_navigation(cx);
                         this.selected_heading = Some(heading_index);
                         this.reading_heading = None;
                         match this.outline_mode {
@@ -3265,6 +3483,8 @@ impl NativeMarkdownApp {
                             }
                             OutlineMode::Focus => this.focused_section = section_index,
                         }
+                        this.navigation_restore = None;
+                        this.push_navigation(cx);
                         cx.notify();
                     })),
             );
@@ -3292,6 +3512,14 @@ impl NativeMarkdownApp {
             SharedString::from(self.preview_markdown[range].to_owned()),
             source_offset,
         )
+    }
+
+    fn preview_offset(&self) -> usize {
+        self.focused_section
+            .and_then(|section| {
+                markdown::focus_range(&self.preview_markdown, &self.outline, section)
+            })
+            .map_or(0, |range| range.start)
     }
 
     fn preview_panel(&self) -> AnyElement {
@@ -3883,7 +4111,15 @@ impl Render for NativeMarkdownApp {
                     return;
                 }
                 let key = &event.keystroke;
-                if key.modifiers.control && !key.modifiers.alt && key.key == "p" {
+                if key.modifiers.alt
+                    && !key.modifiers.control
+                    && !key.modifiers.shift
+                    && matches!(key.key.as_str(), "left" | "right")
+                {
+                    this.navigate(key.key == "left", window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                } else if key.modifiers.control && !key.modifiers.alt && key.key == "p" {
                     this.show_file_picker(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
@@ -3922,6 +4158,20 @@ impl Render for NativeMarkdownApp {
                 APP_CONTEXT
             })
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate(true, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
+                cx.listener(|this, _, window, cx| {
+                    this.navigate(false, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_open))
             .on_action(
@@ -3986,6 +4236,79 @@ mod tests {
     use super::*;
     use gpui::{point, size, Focusable, Modifiers, TestAppContext};
 
+    #[gpui::test]
+    fn navigation_restores_positions_preserves_workspace_and_branches(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir_in("tmp").unwrap();
+        let first = std::path::absolute(directory.path().join("first.md")).unwrap();
+        let second = std::path::absolute(directory.path().join("second.md")).unwrap();
+        let third = std::path::absolute(directory.path().join("third.md")).unwrap();
+        for path in [&first, &second, &third] {
+            std::fs::write(path, "# One\n\ntext\n\n## Two\n\nmore").unwrap();
+        }
+        let (app, cx) = cx
+            .add_window_view(|window, cx| NativeMarkdownApp::new(Some(first.clone()), window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.preview_position = 350.0;
+            app.selected_heading = Some(1);
+            app.focused_section = Some(1);
+            app.open_tree_path(second.clone(), window, cx);
+            app.preview_position = 700.0;
+            app.set_view_mode(ViewMode::Source, cx);
+            let root = app.file_tree.root().unwrap().to_path_buf();
+            app.navigate(true, window, cx);
+            assert_eq!(app.document.path.as_ref(), Some(&first));
+            assert_eq!(app.preview_position, 350.0);
+            assert_eq!(app.selected_heading, Some(1));
+            assert_eq!(app.focused_section, Some(1));
+            assert_eq!(app.view_mode, ViewMode::Source);
+            assert_eq!(app.file_tree.root(), Some(root.as_path()));
+            app.navigate(false, window, cx);
+            assert_eq!(app.document.path.as_ref(), Some(&second));
+            assert_eq!(app.preview_position, 700.0);
+            app.navigate(true, window, cx);
+            app.open_tree_path(third.clone(), window, cx);
+            assert_eq!(app.navigation.len(), 2);
+            app.navigate(false, window, cx);
+            assert_eq!(app.document.path.as_ref(), Some(&third));
+            assert!(!app.navigation.iter().any(|entry| entry.path == second));
+        });
+    }
+
+    #[gpui::test]
+    fn navigation_skips_deleted_files_and_bounds_memory(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir_in("tmp").unwrap();
+        let first = std::path::absolute(directory.path().join("first.md")).unwrap();
+        let second = std::path::absolute(directory.path().join("second.md")).unwrap();
+        let third = std::path::absolute(directory.path().join("third.md")).unwrap();
+        for path in [&first, &second, &third] {
+            std::fs::write(path, "# One\n\n## Two").unwrap();
+        }
+        let (app, cx) = cx
+            .add_window_view(|window, cx| NativeMarkdownApp::new(Some(first.clone()), window, cx));
+        app.update_in(cx, |app, window, cx| {
+            app.open_tree_path(second.clone(), window, cx);
+            app.open_tree_path(third.clone(), window, cx);
+            std::fs::remove_file(&second).unwrap();
+            app.navigate(true, window, cx);
+            assert_eq!(app.document.path.as_ref(), Some(&first));
+            assert!(app.notice.as_ref().unwrap().is_error);
+            app.navigate(false, window, cx);
+            assert_eq!(app.document.path.as_ref(), Some(&third));
+            for index in 0..150 {
+                app.capture_navigation(cx);
+                app.selected_heading = Some(index % 2);
+                app.push_navigation(cx);
+            }
+            assert_eq!(app.navigation.len(), 100);
+            assert_eq!(app.navigation_index, 99);
+            app.capture_navigation(cx);
+            app.push_navigation(cx);
+            assert_eq!(app.navigation.len(), 100);
+        });
+    }
+
     fn draw_app(cx: &mut gpui::VisualTestContext) {
         cx.update(|window, cx| {
             let _ = window.draw(cx);
@@ -3993,6 +4316,101 @@ mod tests {
         cx.run_until_parked();
         cx.update(|window, cx| {
             let _ = window.draw(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn navigation_inputs_and_unsaved_cancel_preserve_history(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir_in("tmp").unwrap();
+        let first = std::path::absolute(directory.path().join("first.md")).unwrap();
+        let second = std::path::absolute(directory.path().join("second.md")).unwrap();
+        for path in [&first, &second] {
+            std::fs::write(
+                path,
+                format!("# One\n\n{}\n\n## Two", "long source line\n".repeat(150)),
+            )
+            .unwrap();
+        }
+        let mut app = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| NativeMarkdownApp::new(Some(first.clone()), window, cx));
+            app = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let app = app.unwrap();
+        app.update_in(cx, |app, window, cx| {
+            app.open_tree_path(second.clone(), window, cx)
+        });
+        cx.simulate_resize(size(px(1180.0), px(780.0)));
+        for source in [false, true] {
+            app.update_in(cx, |app, window, cx| {
+                app.set_view_mode(ViewMode::Source, cx);
+                if source {
+                    app.editor.read(cx).focus_handle(cx).focus(window, cx);
+                } else {
+                    app.file_tree_focus.focus(window, cx);
+                }
+            });
+            draw_app(cx);
+            cx.simulate_keystrokes("alt-left");
+            draw_app(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.document.path.as_ref(), Some(&first))
+            });
+            cx.simulate_keystrokes("alt-right");
+            draw_app(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.document.path.as_ref(), Some(&second))
+            });
+        }
+        let position = cx.debug_bounds("editor-panel").unwrap().center();
+        for (direction, path) in [
+            (gpui::NavigationDirection::Back, &first),
+            (gpui::NavigationDirection::Forward, &second),
+        ] {
+            let button = gpui::MouseButton::Navigate(direction);
+            cx.simulate_mouse_down(position, button, Modifiers::default());
+            cx.simulate_mouse_up(position, button, Modifiers::default());
+            draw_app(cx);
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.document.path.as_ref(), Some(path))
+            });
+        }
+        app.update_in(cx, |app, window, cx| {
+            app.document.content.push_str("\nEdited");
+            app.navigate(true, window, cx);
+        });
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.document.path.as_ref(), Some(&second));
+            assert_eq!(app.navigation_index, 1);
+            assert!(app.document.is_dirty());
+        });
+        app.update_in(cx, |app, window, cx| app.navigate(true, window, cx));
+        cx.simulate_prompt_answer("Don't Save");
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.document.path.as_ref(), Some(&first))
+        });
+        app.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| {
+                editor.set_scroll_offset(point(px(0.0), px(-650.0)), cx)
+            })
+        });
+        draw_app(cx);
+        let offset = app.read_with(cx, |app, cx| app.editor.read(cx).scroll_offset());
+        assert!(offset.y < px(-100.0));
+        app.update_in(cx, |app, window, cx| {
+            app.open_tree_path(second.clone(), window, cx)
+        });
+        draw_app(cx);
+        app.update_in(cx, |app, window, cx| app.navigate(true, window, cx));
+        draw_app(cx);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(app.editor.read(cx).scroll_offset(), offset)
         });
     }
 

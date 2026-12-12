@@ -81,7 +81,6 @@ pub struct FileTree {
     root: Option<PathBuf>,
     directories: HashMap<PathBuf, DirectoryNode>,
     selected: Option<PathBuf>,
-    show_hidden: bool,
     next_request: u64,
 }
 
@@ -91,7 +90,6 @@ impl FileTree {
             root: None,
             directories: HashMap::new(),
             selected: None,
-            show_hidden: false,
             next_request: 1,
         };
         tree.set_root(root);
@@ -106,10 +104,6 @@ impl FileTree {
         self.selected.as_deref()
     }
 
-    pub fn show_hidden(&self) -> bool {
-        self.show_hidden
-    }
-
     pub fn set_selected(&mut self, selected: Option<PathBuf>) {
         self.selected = selected;
     }
@@ -121,14 +115,6 @@ impl FileTree {
         if let Some(root) = self.root.clone() {
             self.directories.insert(root, DirectoryNode::new(true));
         }
-    }
-
-    pub fn set_show_hidden(&mut self, show_hidden: bool) -> Vec<PathBuf> {
-        if self.show_hidden == show_hidden {
-            return Vec::new();
-        }
-        self.show_hidden = show_hidden;
-        self.refresh_paths()
     }
 
     pub fn toggle_directory(&mut self, path: &Path) -> Option<PathBuf> {

@@ -44,6 +44,29 @@ impl Document {
 
     pub fn open(path: PathBuf) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
+        #[cfg(windows)]
+        let path = {
+            use std::path::{Component, Prefix};
+            let mut components = path.components();
+            let mut normalized = match components.next() {
+                Some(Component::Prefix(prefix)) => match prefix.kind() {
+                    Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", drive as char)),
+                    Prefix::VerbatimUNC(server, share) => {
+                        let mut root = std::ffi::OsString::from("\\\\");
+                        root.push(server);
+                        root.push("\\");
+                        root.push(share);
+                        PathBuf::from(root)
+                    }
+                    _ => PathBuf::from(prefix.as_os_str()),
+                },
+                _ => PathBuf::new(),
+            };
+            for component in components {
+                normalized.push(component.as_os_str());
+            }
+            normalized
+        };
         let content = fs::read_to_string(&path)?;
         Ok(Self {
             saved_content: content.clone(),
@@ -156,6 +179,17 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn canonical_links_and_tree_paths_share_document_identity() {
+        let directory = tempfile::tempdir_in("tmp").unwrap();
+        let path = directory.path().join("linked.md");
+        fs::write(&path, "# Link").unwrap();
+        let ordinary = Document::open(path.clone()).unwrap();
+        let linked = Document::open(path.canonicalize().unwrap()).unwrap();
+        assert_eq!(ordinary.path, linked.path);
+    }
 
     #[test]
     fn opening_relative_file_keeps_an_absolute_document_root() {

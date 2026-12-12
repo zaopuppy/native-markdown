@@ -11,7 +11,21 @@ let state = {zoom:1, heading:null, navigation:0, query:'', occurrence:0, searchR
   theme:{id:document.documentElement.dataset.theme,dark:document.documentElement.dataset.dark==='true'}};
 let appliedNavigation = -1, appliedSearch = -1, reloadTicket = 0, loading = false;
 let viewerDialog;
+let appliedHistory = -1, positionTimer, historyIntent = 0;
+for(const type of ['wheel','pointerdown','keydown']) document.addEventListener(type,()=>historyIntent++,{capture:true,passive:true});
 const notify = (kind, detail = {}) => window.ipc?.postMessage(JSON.stringify({kind, ...detail}));
+function reportNavigationPosition() {
+  if(loading) return;
+  const anchor=captureAnchor();
+  notify('navigation-position',{revision:state.historyRevision,base:state.sync?.base||0,y:scrollY,
+    start:anchor?Number(anchor.element.dataset.sourceStart)+(state.sync?.base||0):null,top:anchor?.top});
+}
+window.addEventListener('scroll',()=>{
+  clearTimeout(positionTimer);
+  positionTimer=setTimeout(reportNavigationPosition,80);
+},{passive:true});
+window.addEventListener('blur',reportNavigationPosition);
+document.addEventListener('pointerleave',reportNavigationPosition);
 function loadScript(name) {
   if (!scripts.has(name)) scripts.set(name, new Promise((resolve, reject) => {
     const script = document.createElement('script'); script.src = `/vendor/${name}.js`;
@@ -305,6 +319,26 @@ function applyState() {
   window.readerZoom(state.zoom);
   if(loading) return;
   if(appliedNavigation!==state.navigation) {appliedNavigation=state.navigation;if(state.heading!==null)window.readerNavigate(state.heading);}
+  if(state.historyRestore && appliedHistory!==state.historyRestore.serial) {
+    appliedHistory=state.historyRestore.serial;
+    if(Number.isFinite(state.historyRestore.y)) {
+      scrollSync.previewIntent();
+      const position=state.historyAnchor, serial=appliedHistory, intent=historyIntent;
+      const element=position && documentBlocks().find(block=>Number(block.dataset.sourceStart)+(state.sync?.base||0)===position.start);
+      if(element) {
+        element.scrollIntoView();
+        const anchor={element,top:position.top,x:0};
+        restoreAnchor(anchor);
+        let frames=0;
+        const settle=()=>{
+          if(appliedHistory!==serial || historyIntent!==intent || !element.isConnected) return;
+          restoreAnchor(anchor);
+          if(++frames<6) requestAnimationFrame(settle);
+        };
+        requestAnimationFrame(settle);
+      } else scrollTo(0,state.historyRestore.y);
+    }
+  }
   if(appliedSearch!==state.searchRequest) {
     appliedSearch=state.searchRequest;window.readerFind(state.query,state.occurrence);
     // Updating the browser selection can move native HWND focus into WebView2.
@@ -332,7 +366,11 @@ root.addEventListener('click', event => {
   if(image && !image.closest('a') && image.naturalWidth) {showImage(image);return;}
   const link=event.target.closest('a'); if(!link) return;
   const href=link.getAttribute('href'); event.preventDefault();
-  if(href?.startsWith('#')) {try{document.getElementById(decodeURIComponent(href.slice(1)))?.scrollIntoView();}catch{}}
+  reportNavigationPosition();
+  if(href?.startsWith('#')) {try{
+    const target=document.getElementById(decodeURIComponent(href.slice(1)));
+    if(target) notify('anchor',{heading:Number(target.dataset.headingIndex),revision:state.historyRevision,base:state.sync?.base||0});
+  }catch{}}
   else if(href?.startsWith('/link/')) notify('document-link',{id:href});
   else if(href && /^https?:|^mailto:/i.test(href)) notify('link',{url:href});
 });
@@ -429,6 +467,9 @@ function showViewer(content, width, height, {diagram=false, opener, restore=()=>
   dialog.showModal(); if(diagram) fit(); else zoom(1);
 }
 document.addEventListener('keydown', event => {
+  if(event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && ['ArrowLeft','ArrowRight'].includes(event.key) && !viewerDialog) {
+    event.preventDefault();reportNavigationPosition();notify('navigate',{backward:event.key==='ArrowLeft'});return;
+  }
   if(event.key==='Enter' && state.searchOpen && !viewerDialog && !event.ctrlKey && !event.altKey && !event.metaKey) {
     event.preventDefault(); notify('search-step',{backward:event.shiftKey}); return;
   }
@@ -437,6 +478,11 @@ document.addEventListener('keydown', event => {
   const key=event.key.toLowerCase();
   if(['o','s','f','p','e','n','1','2','3','+','=','-','0'].includes(key)) {event.preventDefault(); notify('shortcut',{key,shift:event.shiftKey});}
 });
+for(const type of ['mousedown','mouseup','auxclick']) document.addEventListener(type,event=>{
+  if(event.button!==3 && event.button!==4) return;
+  event.preventDefault();
+  if(type==='mouseup' && !viewerDialog) {reportNavigationPosition();notify('navigate',{backward:event.button===3});}
+},{capture:true});
 document.addEventListener('wheel',event=>{
   if(event.ctrlKey && !event.target.closest('.diagram-stage')) {event.preventDefault();notify('zoom-wheel',{delta:event.deltaY});}
 },{passive:false});
