@@ -192,6 +192,7 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
     let mut entries = 0;
     let mut files = 0;
     let mut skipped = 0;
+    let mut depth_skipped = 0;
     let mut batch = Vec::new();
     let mut last_publish = Instant::now();
     let reason = 'scan: loop {
@@ -255,7 +256,8 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
             }
             if metadata.is_dir() {
                 if depth >= MAX_DEPTH {
-                    break 'scan "10 level limit · 达到 10 层目录上限";
+                    depth_skipped += 1;
+                    continue;
                 }
                 stack.push((path, depth + 1));
             } else if metadata.is_file() && file_tree::is_markdown_path(&path) {
@@ -283,6 +285,11 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
     if skipped > 0 {
         message.push_str(&format!(
             " Skipped {skipped} unreadable entries · 部分路径无法读取"
+        ));
+    }
+    if depth_skipped > 0 {
+        message.push_str(&format!(
+            " Skipped {depth_skipped} directories deeper than 10 levels · 已跳过 {depth_skipped} 个超过 10 层的目录，结果不完整"
         ));
     }
     message
@@ -748,19 +755,32 @@ mod tests {
     }
 
     #[test]
-    fn depth_limit_stops_and_preserves_results() {
+    fn depth_limit_skips_deep_directories_without_losing_other_branches() {
         let directory = fixture();
         fs::write(directory.path().join("README.md"), "").unwrap();
-        let mut path = directory.path().to_path_buf();
-        for _ in 0..11 {
-            path = path.join("nested");
+        let mut expected = vec![directory.path().join("README.md")];
+        for branch in ["first", "second"] {
+            let mut path = directory.path().join(branch);
+            fs::create_dir_all(&path).unwrap();
+            let shallow = path.join("shallow.md");
+            fs::write(&shallow, "").unwrap();
+            expected.push(shallow);
+            for _ in 1..MAX_DEPTH {
+                path = path.join("nested");
+            }
+            let too_deep = path.join("deeper");
+            fs::create_dir_all(&too_deep).unwrap();
+            fs::write(too_deep.join("excluded.md"), "").unwrap();
+            let boundary = path.join("boundary.md");
+            fs::write(&boundary, "").unwrap();
+            expected.push(boundary);
         }
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("too-deep.md"), "").unwrap();
         let (files, message) = collect(directory.path());
-        assert!(message.contains("10 level limit"));
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "README.md");
+        let mut actual: Vec<_> = files.into_iter().map(|file| file.path).collect();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+        assert!(message.contains("Skipped 2 directories deeper than 10 levels"));
     }
 
     #[test]
