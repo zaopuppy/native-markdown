@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -13,8 +14,9 @@ use gpui::{
 use gpui_component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    Sizable, StyledExt,
+    Selectable, Sizable, StyledExt,
 };
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use crate::{appearance::Palette, file_tree};
 
@@ -23,6 +25,95 @@ const MAX_ENTRIES: usize = 10_000;
 const MAX_FILES: usize = 5_000;
 const MAX_TIME: Duration = Duration::from_secs(10);
 const DISPLAY_LIMIT: usize = 100;
+const MAX_IGNORE_BYTES: usize = 64 * 1024;
+const MAX_TOTAL_IGNORE_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct CachedScan {
+    files: Vec<Candidate>,
+    message: String,
+    needs_scan: bool,
+}
+
+struct IgnoreReader {
+    remaining: usize,
+    issues: usize,
+}
+
+impl IgnoreReader {
+    fn load(
+        &mut self,
+        directory: &Path,
+        cancel: &AtomicBool,
+        started: Instant,
+    ) -> Option<Gitignore> {
+        if cancel.load(Ordering::Acquire) || started.elapsed() >= MAX_TIME {
+            return None;
+        }
+        if self.remaining == 0 {
+            self.issues += 1;
+            return None;
+        }
+        let path = directory.join(".gitignore");
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                self.issues += 1;
+                return None;
+            }
+        };
+        if cancel.load(Ordering::Acquire) || started.elapsed() >= MAX_TIME {
+            return None;
+        }
+        let limit = self.remaining.min(MAX_IGNORE_BYTES);
+        let mut bytes = Vec::new();
+        let result = file.take((limit + 1) as u64).read_to_end(&mut bytes);
+        self.remaining = self.remaining.saturating_sub(bytes.len());
+        if result.is_err() || bytes.len() > limit {
+            self.issues += 1;
+            return None;
+        }
+        let Ok(content) = std::str::from_utf8(&bytes) else {
+            self.issues += 1;
+            return None;
+        };
+        let mut builder = GitignoreBuilder::new(directory);
+        for line in content.trim_start_matches('\u{feff}').lines() {
+            if cancel.load(Ordering::Acquire) || started.elapsed() >= MAX_TIME {
+                return None;
+            }
+            if builder.add_line(Some(path.clone()), line).is_err() {
+                self.issues += 1;
+            }
+        }
+        if cancel.load(Ordering::Acquire) || started.elapsed() >= MAX_TIME {
+            return None;
+        }
+        match builder.build() {
+            Ok(rules) => Some(rules),
+            Err(_) => {
+                self.issues += 1;
+                None
+            }
+        }
+    }
+}
+
+fn gitignored(rules: &[Gitignore], path: &Path, is_dir: bool) -> bool {
+    rules
+        .iter()
+        .rev()
+        .find_map(|rules| {
+            let matched = rules.matched(path, is_dir);
+            if matched.is_none() {
+                None
+            } else {
+                Some(matched.is_ignore())
+            }
+        })
+        .unwrap_or(false)
+}
 
 pub fn native_handle(window: &Window) -> usize {
     #[cfg(windows)]
@@ -114,6 +205,8 @@ struct ScanState {
     started: Option<Instant>,
     message: String,
     cancel: Arc<AtomicBool>,
+    include_ignored: bool,
+    default_cache: Option<CachedScan>,
 }
 
 #[derive(Clone, Default)]
@@ -129,6 +222,40 @@ impl Index {
         state.revision += 1;
         state.needs_scan = true;
         state.message.clear();
+        state.default_cache = None;
+    }
+
+    fn set_include_ignored(&self, include: bool) {
+        let mut state = self.0.lock().unwrap();
+        if state.include_ignored == include {
+            return;
+        }
+        state.cancel.store(true, Ordering::Release);
+        state.generation += 1;
+        state.revision += 1;
+        if include {
+            let mut cached = CachedScan {
+                files: std::mem::take(&mut state.files),
+                message: std::mem::take(&mut state.message),
+                needs_scan: state.needs_scan,
+            };
+            if state.running && !cached.needs_scan {
+                cached
+                    .message
+                    .push_str(" Scan cancelled · 扫描已取消，结果不完整。刷新目录可重扫");
+            }
+            state.default_cache = Some(cached);
+            state.needs_scan = true;
+        } else {
+            let cached = state.default_cache.take().unwrap_or(CachedScan {
+                needs_scan: true,
+                ..Default::default()
+            });
+            state.files = cached.files;
+            state.message = cached.message;
+            state.needs_scan = cached.needs_scan;
+        }
+        state.include_ignored = include;
     }
 
     pub fn cancel(&self) {
@@ -167,9 +294,10 @@ impl Index {
         state.cancel = Arc::new(AtomicBool::new(false));
         let cancel = state.cancel.clone();
         let generation = state.generation;
+        let include_ignored = state.include_ignored;
         let index = self.clone();
         std::thread::spawn(move || {
-            let message = scan(&root, &cancel, |batch| {
+            let message = scan(&root, &cancel, include_ignored, |batch| {
                 let mut state = index.0.lock().unwrap();
                 if state.generation == generation {
                     state.files.extend(batch);
@@ -186,9 +314,27 @@ impl Index {
     }
 }
 
-fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>)) -> String {
+fn scan(
+    root: &Path,
+    cancel: &AtomicBool,
+    include_ignored: bool,
+    mut publish: impl FnMut(Vec<Candidate>),
+) -> String {
     let started = Instant::now();
-    let mut stack = vec![(root.to_path_buf(), 0)];
+    let mut ignore_reader = IgnoreReader {
+        remaining: MAX_TOTAL_IGNORE_BYTES,
+        issues: 0,
+    };
+    let mut parent_rules = Vec::new();
+    if !include_ignored {
+        let parents: Vec<_> = root.ancestors().skip(1).take(64).collect();
+        for parent in parents.into_iter().rev() {
+            if let Some(rules) = ignore_reader.load(parent, cancel, started) {
+                parent_rules.push(rules);
+            }
+        }
+    }
+    let mut stack = vec![(root.to_path_buf(), 0, parent_rules)];
     let mut entries = 0;
     let mut files = 0;
     let mut skipped = 0;
@@ -202,11 +348,22 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
         if started.elapsed() >= MAX_TIME {
             break "10 second limit · 达到 10 秒扫描时限";
         }
-        let Some((path, depth)) = stack.pop() else {
+        let Some((path, depth, mut rules)) = stack.pop() else {
             break "";
         };
         if cancel.load(Ordering::Acquire) {
             break "Scan cancelled · 扫描已取消";
+        }
+        if !include_ignored {
+            if let Some(local) = ignore_reader.load(&path, cancel, started) {
+                rules.push(local);
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            break "Scan cancelled · 扫描已取消";
+        }
+        if started.elapsed() >= MAX_TIME {
+            break "10 second limit · 达到 10 秒扫描时限";
         }
         let mut directory = match fs::read_dir(&path) {
             Ok(directory) => directory,
@@ -249,9 +406,12 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
                 }
             };
             if file_tree::is_hidden(&name, &metadata)
-                || file_tree::is_common_heavy_directory(&name, &metadata)
+                || (!include_ignored && file_tree::is_common_heavy_directory(&name, &metadata))
                 || file_tree::is_reparse_or_symlink(&metadata)
             {
+                continue;
+            }
+            if !include_ignored && gitignored(&rules, &path, metadata.is_dir()) {
                 continue;
             }
             if metadata.is_dir() {
@@ -259,7 +419,7 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
                     depth_skipped += 1;
                     continue;
                 }
-                stack.push((path, depth + 1));
+                stack.push((path, depth + 1, rules.clone()));
             } else if metadata.is_file() && file_tree::is_markdown_path(&path) {
                 batch.push(Candidate::new(path, root));
                 files += 1;
@@ -291,6 +451,9 @@ fn scan(root: &Path, cancel: &AtomicBool, mut publish: impl FnMut(Vec<Candidate>
         message.push_str(&format!(
             " Skipped {depth_skipped} directories deeper than 10 levels · 已跳过 {depth_skipped} 个超过 10 层的目录，结果不完整"
         ));
+    }
+    if ignore_reader.issues > 0 {
+        message.push_str(" Some .gitignore rules could not be loaded (64 KiB/file, 1 MiB/scan) · 部分忽略规则无法读取、无效或超过上限");
     }
     message
 }
@@ -376,6 +539,7 @@ impl FilePicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        index.set_include_ignored(false);
         window.set_window_title("Quick open · 快速打开");
         let input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search filename or path · 搜索文件名或路径")
@@ -454,6 +618,7 @@ impl FilePicker {
         }
         self.closed = true;
         self.index.cancel();
+        self.index.set_include_ignored(false);
         cx.emit(event);
     }
 
@@ -524,6 +689,7 @@ impl Render for FilePicker {
             .map(|path| path.display().to_string())
             .unwrap_or_default();
         let scanning = state.running;
+        let include_ignored = state.include_ignored;
         let message = if !state.message.is_empty() {
             state.message.clone()
         } else if scanning
@@ -591,10 +757,31 @@ impl Render for FilePicker {
                     .child(Input::new(&self.input))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(palette.muted))
-                            .truncate()
-                            .child(root_label),
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(rgb(palette.muted))
+                                    .truncate()
+                                    .child(root_label),
+                            )
+                            .child(
+                                Button::new("picker-include-ignored")
+                                    .label("包含忽略目录")
+                                    .small()
+                                    .ghost()
+                                    .selected(include_ignored)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.index.set_include_ignored(!include_ignored);
+                                        this.update_results(true);
+                                        this.input.update(cx, |input, cx| input.focus(window, cx));
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -707,7 +894,9 @@ mod tests {
 
     fn collect(root: &Path) -> (Vec<Candidate>, String) {
         let mut files = Vec::new();
-        let message = scan(root, &AtomicBool::new(false), |batch| files.extend(batch));
+        let message = scan(root, &AtomicBool::new(false), false, |batch| {
+            files.extend(batch)
+        });
         (files, message)
     }
 
@@ -735,6 +924,102 @@ mod tests {
     }
 
     #[test]
+    fn gitignore_prunes_directories_and_honors_nested_negation() {
+        let directory = fixture();
+        for folder in [
+            "generated/deep",
+            "docs",
+            "sub/build",
+            "build",
+            "node_modules",
+        ] {
+            fs::create_dir_all(directory.path().join(folder)).unwrap();
+        }
+        fs::write(
+            directory.path().join(".gitignore"),
+            "generated/\n/build/\n*.markdown\n!keep.markdown\n",
+        )
+        .unwrap();
+        fs::write(
+            directory.path().join("docs/.gitignore"),
+            "!nested.markdown\nprivate.md\n",
+        )
+        .unwrap();
+        fs::write(directory.path().join("generated/.gitignore"), [0xff, 0xfe]).unwrap();
+        for file in [
+            "README.md",
+            "keep.markdown",
+            "skip.markdown",
+            "docs/nested.markdown",
+            "docs/private.md",
+            "sub/build/visible.md",
+            "build/excluded.md",
+            "generated/deep/excluded.md",
+            "node_modules/excluded.md",
+        ] {
+            fs::write(directory.path().join(file), "").unwrap();
+        }
+        let (files, message) = collect(directory.path());
+        assert!(message.is_empty(), "{message}");
+        let mut names: Vec<_> = files.into_iter().map(|file| file.relative).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "README.md",
+                "docs/nested.markdown",
+                "keep.markdown",
+                "sub/build/visible.md"
+            ]
+        );
+        let mut included = Vec::new();
+        let message = scan(directory.path(), &AtomicBool::new(false), true, |batch| {
+            included.extend(batch)
+        });
+        assert!(
+            message.is_empty(),
+            "temporary inclusion must not read ignored rules: {message}"
+        );
+        assert_eq!(included.len(), 9);
+    }
+
+    #[test]
+    fn gitignore_from_parent_applies_when_opening_a_subfolder() {
+        let directory = fixture();
+        fs::create_dir_all(directory.path().join("docs/output")).unwrap();
+        fs::write(directory.path().join(".gitignore"), "/docs/output/\n").unwrap();
+        fs::write(directory.path().join("docs/visible.md"), "").unwrap();
+        fs::write(directory.path().join("docs/output/excluded.md"), "").unwrap();
+        let (files, message) = collect(&directory.path().join("docs"));
+        assert!(message.is_empty(), "{message}");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "visible.md");
+    }
+
+    #[test]
+    fn unreadable_or_oversized_gitignore_reports_rule_limits() {
+        let directory = fixture();
+        fs::write(
+            directory.path().join(".gitignore"),
+            vec![b'a'; MAX_IGNORE_BYTES + 1],
+        )
+        .unwrap();
+        fs::write(directory.path().join("visible.md"), "").unwrap();
+        let (files, message) = collect(directory.path());
+        assert_eq!(files.len(), 1);
+        assert!(message.contains("64 KiB/file"));
+        let mut reader = IgnoreReader {
+            remaining: 1,
+            issues: 0,
+        };
+        assert!(reader
+            .load(directory.path(), &AtomicBool::new(false), Instant::now())
+            .is_none());
+        assert_eq!(reader.remaining, 0);
+        assert_eq!(reader.issues, 1);
+    }
+
+    #[test]
     fn cancellation_stops_enumeration_after_published_batch() {
         let directory = fixture();
         for number in 0..200 {
@@ -742,7 +1027,7 @@ mod tests {
         }
         let cancel = AtomicBool::new(false);
         let mut collected = Vec::new();
-        let message = scan(directory.path(), &cancel, |batch| {
+        let message = scan(directory.path(), &cancel, false, |batch| {
             collected.extend(batch);
             cancel.store(true, Ordering::Release);
         });
@@ -750,7 +1035,7 @@ mod tests {
         assert!(collected.len() <= 64);
         assert!(!collected.is_empty());
         let mut calls = 0;
-        scan(directory.path(), &cancel, |_| calls += 1);
+        scan(directory.path(), &cancel, false, |_| calls += 1);
         assert_eq!(calls, 0);
     }
 
@@ -825,6 +1110,42 @@ mod tests {
         assert_eq!(index.0.lock().unwrap().revision, revision);
         assert_eq!(index.0.lock().unwrap().files.len(), 1);
         index.invalidate(Some(directory.path().to_path_buf()));
+        index.ensure_scan();
+        wait_for_scan(&index);
+        assert_eq!(index.0.lock().unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn temporary_inclusion_restores_default_cache_without_rescanning() {
+        let directory = fixture();
+        fs::create_dir_all(directory.path().join("output")).unwrap();
+        fs::write(directory.path().join(".gitignore"), "output/\n").unwrap();
+        fs::write(directory.path().join("visible.md"), "").unwrap();
+        fs::write(directory.path().join("output/ignored.md"), "").unwrap();
+        let index = Index::default();
+        index.invalidate(Some(directory.path().to_path_buf()));
+        index.ensure_scan();
+        wait_for_scan(&index);
+        assert_eq!(index.0.lock().unwrap().files.len(), 1);
+        index.set_include_ignored(true);
+        index.ensure_scan();
+        wait_for_scan(&index);
+        assert_eq!(index.0.lock().unwrap().files.len(), 2);
+        fs::write(directory.path().join("new.md"), "").unwrap();
+        index.set_include_ignored(false);
+        index.ensure_scan();
+        {
+            let state = index.0.lock().unwrap();
+            assert!(!state.running);
+            assert!(!state.include_ignored);
+            assert_eq!(state.files.len(), 1);
+            assert_eq!(state.files[0].name, "visible.md");
+        }
+        index.set_include_ignored(true);
+        index.ensure_scan();
+        wait_for_scan(&index);
+        index.invalidate(Some(directory.path().to_path_buf()));
+        index.set_include_ignored(false);
         index.ensure_scan();
         wait_for_scan(&index);
         assert_eq!(index.0.lock().unwrap().files.len(), 2);

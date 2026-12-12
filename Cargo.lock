@@ -4313,6 +4313,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "htmd",
+ "ignore",
  "percent-encoding",
  "pulldown-cmark",
  "reqwest",
