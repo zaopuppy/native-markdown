@@ -603,8 +603,12 @@ impl Render for FilePicker {
                         div()
                             .id(("file-picker-row", row))
                             .px_3()
-                            .py_2()
-                            .v_flex()
+                            .h(px(28.0))
+                            .flex_none()
+                            .h_flex()
+                            .items_center()
+                            .gap_3()
+                            .overflow_hidden()
                             .cursor_pointer()
                             .bg(rgb(if row == self.selected {
                                 palette.selection
@@ -619,9 +623,18 @@ impl Render for FilePicker {
                                 this.dismiss(PickerEvent::Open(path.clone()), cx);
                                 window.remove_window();
                             }))
-                            .child(div().text_sm().truncate().child(file.name.clone()))
                             .child(
                                 div()
+                                    .flex_none()
+                                    .max_w(gpui::relative(0.55))
+                                    .text_sm()
+                                    .truncate()
+                                    .child(file.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_xs()
                                     .text_color(rgb(palette.muted))
                                     .truncate()
