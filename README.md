@@ -28,6 +28,8 @@ The picker scans on first use and keeps its file list in memory until you refres
 
 By default, quick open also respects ancestor and nested `.gitignore` files, including negated rules. Ignored directories are pruned before traversal, and ignored files are excluded. **包含忽略目录** temporarily includes these paths and common dependency directories; hidden/system paths and links remain excluded. Changing this switch starts a new scan; switching it off or closing the picker restores the default cached list. It is never persisted. Ignore files are read only during scanning, with limits of 64 KiB per file and 1 MiB per scan; invalid, unreadable or oversized rules produce a warning. No Git process, global Git configuration or `.git/info/exclude` is used. Refresh the folder after editing ignore rules.
 
+The quick-open window closes automatically when you click outside it or switch to another window, without taking focus back. Using controls inside the picker keeps it open; Escape still closes it and restores the original focus.
+
 When no document is open, use **New document** at the bottom of the left sidebar to start writing (`Ctrl+N` also works).
 
 ### Diagrams you can actually explore

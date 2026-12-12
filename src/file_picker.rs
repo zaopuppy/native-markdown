@@ -507,6 +507,7 @@ pub enum PickerEvent {
     Open(PathBuf),
     ChooseFolder,
     Cancel,
+    Blur,
 }
 
 pub struct FilePicker {
@@ -526,7 +527,9 @@ pub struct FilePicker {
     scroll: ScrollHandle,
     generation: u64,
     closed: bool,
+    was_active: bool,
     _subscription: Subscription,
+    _activation: Subscription,
 }
 
 impl EventEmitter<PickerEvent> for FilePicker {}
@@ -553,6 +556,14 @@ impl FilePicker {
                     cx.notify();
                 }
             });
+        let activation = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            if window.is_window_active() {
+                this.was_active = true;
+            } else if this.was_active && !this.closed {
+                this.dismiss(PickerEvent::Blur, cx);
+                window.remove_window();
+            }
+        });
         let picker = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| {
@@ -603,7 +614,9 @@ impl FilePicker {
             generation: u64::MAX,
             scroll: ScrollHandle::new(),
             closed: false,
+            was_active: window.is_window_active(),
             _subscription: subscription,
+            _activation: activation,
         }
     }
 

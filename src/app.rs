@@ -2065,10 +2065,12 @@ impl NativeMarkdownApp {
                         cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
                             this.picker = None;
                             this.picker_index.cancel();
-                            window.activate_window();
-                            this.focus_native_surface();
-                            if let Some(focus) = &previous_focus {
-                                focus.focus(window, cx);
+                            if !matches!(event, crate::file_picker::PickerEvent::Blur) {
+                                window.activate_window();
+                                this.focus_native_surface();
+                                if let Some(focus) = &previous_focus {
+                                    focus.focus(window, cx);
+                                }
                             }
                             match event {
                                 crate::file_picker::PickerEvent::Open(path) => this
@@ -2080,7 +2082,8 @@ impl NativeMarkdownApp {
                                 crate::file_picker::PickerEvent::ChooseFolder => {
                                     this.choose_tree_root(window, cx)
                                 }
-                                crate::file_picker::PickerEvent::Cancel => {}
+                                crate::file_picker::PickerEvent::Cancel
+                                | crate::file_picker::PickerEvent::Blur => {}
                             }
                             cx.notify();
                         }),
