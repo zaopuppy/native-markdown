@@ -109,6 +109,7 @@ actions!(
     [
         NewDocument,
         OpenDocument,
+        QuickOpen,
         SaveDocument,
         SaveDocumentAs,
         PastePlainText,
@@ -142,6 +143,7 @@ pub fn bind_keys(cx: &mut App) {
         ),
         KeyBinding::new("ctrl-n", NewDocument, Some(APP_CONTEXT)),
         KeyBinding::new("ctrl-o", OpenDocument, Some(APP_CONTEXT)),
+        KeyBinding::new("ctrl-p", QuickOpen, Some(APP_CONTEXT)),
         KeyBinding::new("ctrl-s", SaveDocument, Some(APP_CONTEXT)),
         KeyBinding::new("ctrl-shift-s", SaveDocumentAs, Some(APP_CONTEXT)),
         KeyBinding::new("ctrl-shift-v", PastePlainText, Some("NativeMarkdownSource")),
@@ -249,6 +251,12 @@ pub struct NativeMarkdownApp {
     app_focus: FocusHandle,
     view_mode: ViewMode,
     file_tree: FileTree,
+    picker_index: crate::file_picker::Index,
+    picker: Option<(
+        gpui::WindowHandle<gpui_component::Root>,
+        Entity<crate::file_picker::FilePicker>,
+    )>,
+    picker_subscription: Option<Subscription>,
     file_tree_focus: FocusHandle,
     tree_context_path: Option<PathBuf>,
     file_tree_open: bool,
@@ -891,7 +899,7 @@ impl NativeMarkdownApp {
                 let shift = value["shift"].as_bool().unwrap_or(false);
                 if matches!(
                     value["key"].as_str(),
-                    Some("o" | "n" | "f" | "e" | "1" | "2" | "3")
+                    Some("o" | "n" | "f" | "p" | "e" | "1" | "2" | "3")
                 ) || (shift && value["key"] == "s")
                 {
                     if let Some(view) = &self.web_preview {
@@ -906,6 +914,7 @@ impl NativeMarkdownApp {
                     Some("s") if shift => self.save_as(None, window, cx),
                     Some("s") => self.save_current(window, cx),
                     Some("f") => self.show_search(window, cx),
+                    Some("p") => self.show_file_picker(window, cx),
                     Some("e") => self.on_toggle_preview(&TogglePreview, window, cx),
                     Some("1") => self.set_view_mode(ViewMode::Preview, cx),
                     Some("2") => self.set_view_mode(ViewMode::Split, cx),
@@ -1127,19 +1136,33 @@ impl NativeMarkdownApp {
                     this.refresh_file_tree(window, cx);
                 }
             }),
+            cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+                if let Some((handle, _)) = &this.picker {
+                    let owner = crate::file_picker::native_handle(window);
+                    let _ = handle.update(cx, |_, window, _| {
+                        crate::file_picker::position_window(window, owner, false)
+                    });
+                }
+            }),
         ];
 
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            if this
-                .update(cx, |this, cx| {
-                    if this.run_background_maintenance() {
-                        cx.notify();
-                    }
-                })
-                .is_err()
-            {
-                break;
+        cx.spawn(async move |this, cx| {
+            let mut previous_scan_status = None;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this
+                    .update(cx, |this, cx| {
+                        let scan_status = this.picker_index.status();
+                        let scan_changed = previous_scan_status != scan_status;
+                        previous_scan_status = scan_status;
+                        if this.run_background_maintenance() || scan_changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -1196,7 +1219,10 @@ impl NativeMarkdownApp {
             sync_scroll_enabled: true,
             app_focus: cx.focus_handle(),
             view_mode: ViewMode::Preview,
-            file_tree: FileTree::new(tree_root),
+            file_tree: FileTree::new(tree_root.clone()),
+            picker_index: crate::file_picker::Index::default(),
+            picker: None,
+            picker_subscription: None,
             file_tree_focus,
             tree_context_path: None,
             file_tree_open: layout.file_tree_open,
@@ -1230,6 +1256,7 @@ impl NativeMarkdownApp {
             paste_request: 0,
             _subscriptions: subscriptions,
         };
+        app.picker_index.invalidate(tree_root);
         if let Some(root) = app.file_tree.root().map(Path::to_path_buf) {
             app.load_tree_directory(root, window, cx);
         }
@@ -1244,6 +1271,7 @@ impl NativeMarkdownApp {
             false
         } else {
             Document::clear_recovery();
+            self.close_file_picker(cx);
             true
         }
     }
@@ -1343,6 +1371,9 @@ impl NativeMarkdownApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_tree.root() != root.as_deref() {
+            self.picker_index.invalidate(root.clone());
+        }
         self.recent_folder_pending = root.clone();
         self.file_tree.set_root(root);
         if let Some(root) = self.file_tree.root().map(Path::to_path_buf) {
@@ -1360,6 +1391,9 @@ impl NativeMarkdownApp {
             .map(Path::to_path_buf);
         // Following a document's directory is implicit navigation, not another folder open.
         self.recent_folder_pending = None;
+        if self.file_tree.root() != root.as_deref() {
+            self.picker_index.invalidate(root.clone());
+        }
         self.file_tree.set_root(root);
         if let Some(root) = self.file_tree.root().map(Path::to_path_buf) {
             self.load_tree_directory(root, window, cx);
@@ -1416,6 +1450,8 @@ impl NativeMarkdownApp {
     }
 
     fn refresh_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker_index
+            .invalidate(self.file_tree.root().map(Path::to_path_buf));
         self.refresh_file_tree(window, cx);
         if self.document.path.is_some() {
             self.request_document_action(DocumentAction::Reload, window, cx);
@@ -1708,6 +1744,7 @@ impl NativeMarkdownApp {
             DocumentAction::Recover => self.recover(window, cx),
             DocumentAction::CloseWindow => {
                 Document::clear_recovery();
+                self.close_file_picker(cx);
                 window.remove_window();
             }
         }
@@ -1953,6 +1990,106 @@ impl NativeMarkdownApp {
         if let Some(preview) = &self.web_preview {
             preview.borrow().focus_parent();
         }
+    }
+
+    fn close_file_picker(&mut self, cx: &mut Context<Self>) {
+        self.picker_index.cancel();
+        if let Some((handle, _)) = self.picker.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        self.picker_subscription = None;
+    }
+
+    fn show_file_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_in_flight {
+            return;
+        }
+        if let Some((handle, picker)) = &self.picker {
+            let picker = picker.clone();
+            if handle
+                .update(cx, |_, window, cx| {
+                    picker.update(cx, |picker, cx| picker.focus(window, cx))
+                })
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let previous_focus = window.focused(cx);
+        self.focus_native_surface();
+        let bounds = window.bounds();
+        let dimensions = gpui::size(
+            px(620.).min(bounds.size.width),
+            px(480.).min(bounds.size.height),
+        );
+        let picker_bounds = gpui::Bounds::new(
+            gpui::point(
+                bounds.origin.x + (bounds.size.width - dimensions.width) / 2.,
+                bounds.origin.y + (bounds.size.height - dimensions.height) / 2.,
+            ),
+            dimensions,
+        );
+        let index = self.picker_index.clone();
+        let owner = crate::file_picker::native_handle(window);
+        let palette = self.palette();
+        let recent = self.recent.files.clone();
+        let mut view = None;
+        let result = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(picker_bounds)),
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            |window, cx| {
+                crate::file_picker::position_window(window, owner, true);
+                let picker = cx.new(|cx| {
+                    crate::file_picker::FilePicker::new(index, palette, recent, window, cx)
+                });
+                let weak = picker.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    let _ = weak.update(cx, |picker, cx| {
+                        picker.dismiss(crate::file_picker::PickerEvent::Cancel, cx)
+                    });
+                    true
+                });
+                view = Some(picker.clone());
+                cx.new(|cx| gpui_component::Root::new(picker, window, cx))
+            },
+        );
+        match result {
+            Ok(handle) => {
+                let picker = view.unwrap();
+                self.picker_subscription =
+                    Some(
+                        cx.subscribe_in(&picker, window, move |this, _, event, window, cx| {
+                            this.picker = None;
+                            this.picker_index.cancel();
+                            window.activate_window();
+                            this.focus_native_surface();
+                            if let Some(focus) = &previous_focus {
+                                focus.focus(window, cx);
+                            }
+                            match event {
+                                crate::file_picker::PickerEvent::Open(path) => this
+                                    .request_document_action(
+                                        DocumentAction::OpenTreePath(path.clone()),
+                                        window,
+                                        cx,
+                                    ),
+                                crate::file_picker::PickerEvent::ChooseFolder => {
+                                    this.choose_tree_root(window, cx)
+                                }
+                                crate::file_picker::PickerEvent::Cancel => {}
+                            }
+                            cx.notify();
+                        }),
+                    );
+                self.picker = Some((handle, picker));
+            }
+            Err(error) => self.set_notice(format!("Could not open file picker: {error}"), true),
+        }
+        cx.notify();
     }
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3654,6 +3791,9 @@ impl NativeMarkdownApp {
                     .text_color(left_color)
                     .child(left),
             )
+            .when_some(self.picker_index.status(), |view, status| {
+                view.child(status)
+            })
             .child(format!(
                 "{} words · {} min read",
                 self.word_count, self.reading_minutes
@@ -3740,7 +3880,11 @@ impl Render for NativeMarkdownApp {
                     return;
                 }
                 let key = &event.keystroke;
-                if key.modifiers.control && !key.modifiers.alt && key.key == "f" {
+                if key.modifiers.control && !key.modifiers.alt && key.key == "p" {
+                    this.show_file_picker(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                } else if key.modifiers.control && !key.modifiers.alt && key.key == "f" {
                     this.show_search(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
@@ -3777,6 +3921,9 @@ impl Render for NativeMarkdownApp {
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_action(cx.listener(Self::on_new))
             .on_action(cx.listener(Self::on_open))
+            .on_action(
+                cx.listener(|this, _: &QuickOpen, window, cx| this.show_file_picker(window, cx)),
+            )
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_save_as))
             .on_action(cx.listener(Self::on_find))

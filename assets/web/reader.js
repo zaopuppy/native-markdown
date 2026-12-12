@@ -435,7 +435,7 @@ document.addEventListener('keydown', event => {
   if(event.key==='Escape' && !viewerDialog) {notify('escape');return;}
   if(!event.ctrlKey || event.altKey) return;
   const key=event.key.toLowerCase();
-  if(['o','s','f','e','n','1','2','3','+','=','-','0'].includes(key)) {event.preventDefault(); notify('shortcut',{key,shift:event.shiftKey});}
+  if(['o','s','f','p','e','n','1','2','3','+','=','-','0'].includes(key)) {event.preventDefault(); notify('shortcut',{key,shift:event.shiftKey});}
 });
 document.addEventListener('wheel',event=>{
   if(event.ctrlKey && !event.target.closest('.diagram-stage')) {event.preventDefault();notify('zoom-wheel',{delta:event.deltaY});}

@@ -7,6 +7,7 @@ mod app;
 mod appearance;
 mod benchmark;
 mod document;
+mod file_picker;
 mod file_tree;
 mod layout_settings;
 mod markdown;

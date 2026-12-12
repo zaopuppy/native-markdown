@@ -344,14 +344,14 @@ fn entry_rank(kind: EntryKind) -> u8 {
     }
 }
 
-fn is_common_heavy_directory(name: &str, metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_common_heavy_directory(name: &str, metadata: &fs::Metadata) -> bool {
     metadata.is_dir()
         && COMMON_HEAVY_DIRECTORIES
             .iter()
             .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
-fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
     if name.starts_with('.') {
         return true;
     }
@@ -369,7 +369,7 @@ fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(metadata: &fs::Metadata) -> bool {
     if metadata.file_type().is_symlink() {
         return true;
     }

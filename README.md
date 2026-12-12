@@ -22,6 +22,10 @@ Start in reading mode, with the document taking center stage. Browse nearby Mark
 
 Open a file with `Ctrl+O`, drop it into the window, or pass its path on the command line. Recent files and folders are a click away in the File menu.
 
+Press `Ctrl+P` to quickly open a Markdown file in the current sidebar folder, including unopened subfolders. Search by filename or relative path with case-insensitive fuzzy matching; use Up/Down and Enter, or click a result. Escape cancels and restores focus. Opening a result preserves the folder root and reading/editing mode, with the usual unsaved-change prompt.
+
+The picker scans on first use and keeps its file list in memory until you refresh the sidebar folder or change roots. Typing only filters that list (200 ms debounce); it never reads document contents. Hidden/system paths, common dependency directories and links are excluded, and only `.md` / `.markdown` are included. Scans stop at 10 directory levels below the root, 10,000 entries, 5,000 Markdown files or 10 seconds, retaining partial results with a warning. Unreadable paths are reported. Closing the picker cancels further enumeration; an outstanding filesystem call must return before the worker can stop. The status bar indicates any scan still stopping. Cancelled/limited lists also stay cached until folder refresh; external file changes require refresh. No index is written to disk.
+
 When no document is open, use **New document** at the bottom of the left sidebar to start writing (`Ctrl+N` also works).
 
 ### Diagrams you can actually explore
@@ -98,6 +102,7 @@ Launch without a path for the welcome screen. Running the app requires no Node r
 | Action | Shortcut |
 | --- | --- |
 | New / Open | `Ctrl+N` / `Ctrl+O` |
+| Quick open in folder | `Ctrl+P` |
 | Save / Save As | `Ctrl+S` / `Ctrl+Shift+S` |
 | Find | `Ctrl+F` |
 | Next / previous match, with Find focused | `Enter` / `Shift+Enter` |
