@@ -1935,7 +1935,6 @@ impl NativeMarkdownApp {
             DocumentAction::New => {
                 Document::clear_recovery();
                 self.replace_document(Document::new_document(), window, cx);
-                self.set_file_tree_root(None, window, cx);
                 self.view_mode = ViewMode::Split;
                 self.set_notice("New document", false);
             }
@@ -2097,7 +2096,13 @@ impl NativeMarkdownApp {
         let mut dialog = AsyncFileDialog::new()
             .add_filter("Markdown", &["md", "markdown"])
             .set_file_name(self.document.display_name());
-        if let Some(parent) = self.document.path.as_deref().and_then(Path::parent) {
+        if let Some(parent) = self
+            .document
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| self.file_tree.root())
+        {
             dialog = dialog.set_directory(parent);
         }
         self.dialog_in_flight = true;
@@ -5402,6 +5407,48 @@ mod tests {
             preview.size.height,
             workspace.size.height
         );
+    }
+
+    #[gpui::test]
+    fn new_document_preserves_loaded_tree(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir_in("tmp").unwrap();
+        let path = directory.path().join("first.md");
+        let nested = directory.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(&path, "# First").unwrap();
+        std::fs::write(nested.join("second.md"), "# Second").unwrap();
+        let (app, cx) =
+            cx.add_window_view(|window, cx| NativeMarkdownApp::new(Some(path.clone()), window, cx));
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let root = app.file_tree.root().unwrap().to_path_buf();
+                let nested = root.join("nested");
+                let request = app.file_tree.begin_load(&root);
+                assert!(app.file_tree.finish_load(
+                    &root,
+                    request,
+                    file_tree::scan_directory(&root, false)
+                ));
+                app.file_tree.toggle_directory(&nested);
+                let request = app.file_tree.begin_load(&nested);
+                assert!(app.file_tree.finish_load(
+                    &nested,
+                    request,
+                    file_tree::scan_directory(&nested, false)
+                ));
+                let rows = app.file_tree.visible_rows();
+                app.file_tree.set_selected(Some(path.clone()));
+                assert_eq!(app.file_tree.selected(), Some(path.as_path()));
+                app.on_new(&NewDocument, window, cx);
+                assert_eq!(app.file_tree.root(), Some(root.as_path()));
+                assert_eq!(app.file_tree.visible_rows(), rows);
+                assert!(app.file_tree.selected().is_none());
+                assert!(app.document.path.is_none());
+                assert_eq!(app.document.content, "# Untitled\n\n");
+                assert_eq!(app.view_mode, ViewMode::Split);
+            });
+        });
     }
 
     #[gpui::test]

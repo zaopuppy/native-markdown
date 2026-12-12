@@ -32,6 +32,8 @@ The quick-open window closes automatically when you click outside it or switch t
 
 When no document is open, use **New document** at the bottom of the left sidebar to start writing (`Ctrl+N` also works).
 
+Creating a new document keeps the current sidebar folder and expanded directories. The first save defaults to that folder.
+
 ### Diagrams you can actually explore
 
 Mermaid diagrams render locally as SVG. Zoom into the details, fit the whole flow, or expand the diagram for a closer look. Switch between moving the diagram and selecting its labels—copying text stays useful even inside a chart.
