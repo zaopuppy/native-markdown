@@ -209,6 +209,7 @@ enum DocumentAction {
     OpenDialog,
     OpenPath(PathBuf),
     OpenTreePath(PathBuf),
+    Reload,
     Recover,
     CloseWindow,
 }
@@ -1414,6 +1415,13 @@ impl NativeMarkdownApp {
         }
     }
 
+    fn refresh_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_file_tree(window, cx);
+        if self.document.path.is_some() {
+            self.request_document_action(DocumentAction::Reload, window, cx);
+        }
+    }
+
     fn load_tree_directory(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let request = self.file_tree.begin_load(&path);
         let show_hidden = self.file_tree.show_hidden();
@@ -1680,6 +1688,23 @@ impl NativeMarkdownApp {
             DocumentAction::OpenDialog => self.open_dialog(window, cx),
             DocumentAction::OpenPath(path) => self.open_path(path, window, cx),
             DocumentAction::OpenTreePath(path) => self.open_tree_path(path, window, cx),
+            DocumentAction::Reload => {
+                if let Some(path) = self.document.path.clone() {
+                    match Document::open(path) {
+                        Ok(document) => {
+                            let view_mode = self.view_mode;
+                            Document::clear_recovery();
+                            self.replace_document(document, window, cx);
+                            self.view_mode = view_mode;
+                            self.set_notice("Document reloaded", false);
+                        }
+                        Err(error) => {
+                            self.set_notice(format!("Could not reload document: {error}"), true);
+                            cx.notify();
+                        }
+                    }
+                }
+            }
             DocumentAction::Recover => self.recover(window, cx),
             DocumentAction::CloseWindow => {
                 Document::clear_recovery();
@@ -2632,12 +2657,12 @@ impl NativeMarkdownApp {
                     .child(
                         Button::new("tree-refresh")
                             .icon(tool_icon(r#"<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6 7a7 7 0 0 1 12-1l2 6M4 12l2 6a7 7 0 0 0 12-1"/>"#))
-                            .accessibility_label("Tree Refresh")
+                            .accessibility_label("Refresh folder and document")
                             .small()
                             .ghost()
-                            .disabled(root.is_none())
+                            .disabled(root.is_none() && !has_document_path)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.refresh_file_tree(window, cx)
+                                this.refresh_workspace(window, cx)
                             })),
                     )
                     .child(
@@ -4712,6 +4737,67 @@ mod tests {
             assert_eq!(app.view_mode, ViewMode::Split);
             assert!(!app.dialog_in_flight);
         });
+    }
+
+    #[gpui::test]
+    fn refresh_reloads_disk_content_and_keeps_mode_and_tree(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("refresh.md");
+        std::fs::write(&path, "# Before").unwrap();
+        let (app, cx) =
+            cx.add_window_view(|window, cx| NativeMarkdownApp::new(Some(path.clone()), window, cx));
+        std::fs::write(&path, "# After").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.view_mode = ViewMode::Source;
+                app.refresh_workspace(window, cx);
+                assert_eq!(app.document.content, "# After");
+                assert!(!app.document.is_dirty());
+                assert_eq!(app.editor.read(cx).value().as_str(), "# After");
+                assert_eq!(app.view_mode, ViewMode::Source);
+                assert_eq!(app.file_tree.root(), Some(directory.path()));
+            });
+        });
+        std::fs::remove_file(&path).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.refresh_workspace(window, cx);
+                assert_eq!(app.document.content, "# After");
+                assert_eq!(app.view_mode, ViewMode::Source);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_protects_unsaved_changes(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("refresh.md");
+        std::fs::write(&path, "# On disk").unwrap();
+        let (app, cx) =
+            cx.add_window_view(|window, cx| NativeMarkdownApp::new(Some(path.clone()), window, cx));
+        for answer in ["Cancel", "Don't Save", "Save"] {
+            cx.update(|window, cx| {
+                app.update(cx, |app, cx| {
+                    app.document.content = "# Edited".into();
+                    app.refresh_workspace(window, cx);
+                });
+            });
+            assert!(cx.has_pending_prompt());
+            cx.simulate_prompt_answer(answer);
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                let expected = if answer == "Don't Save" {
+                    "# On disk"
+                } else {
+                    "# Edited"
+                };
+                assert_eq!(app.document.content, expected);
+                assert_eq!(app.document.is_dirty(), answer == "Cancel");
+            });
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Edited");
     }
 
     #[gpui::test]

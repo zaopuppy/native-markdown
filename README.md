@@ -109,6 +109,8 @@ Use `Ctrl+mouse-wheel` over the source editor or reading pane to zoom the docume
 
 With the file tree focused, use `Up` / `Down` to move, `Left` / `Right` to collapse or expand, and `Enter` to open a file.
 
+The sidebar Refresh button refreshes the folder contents and reloads the current Markdown file from disk while keeping the current viewing mode. Unsaved edits prompt you to save, discard, or cancel reloading; a read failure keeps the current document. Untitled documents are left untouched.
+
 ## Local files, clear boundaries
 
 Your documents stay ordinary UTF-8 Markdown files. Mermaid, math, and code highlighting use bundled assets and work without a CDN.
