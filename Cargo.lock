@@ -4314,6 +4314,7 @@ dependencies = [
  "gpui-pre-platform",
  "htmd",
  "ignore",
+ "image",
  "percent-encoding",
  "pulldown-cmark",
  "reqwest",

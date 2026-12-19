@@ -149,6 +149,7 @@ fn read_format(name: &str) -> Option<String> {
 
 #[derive(Clone)]
 enum Source {
+    Clipboard(Vec<u8>),
     Bytes(Vec<u8>),
     Location(String),
 }
@@ -597,11 +598,11 @@ impl Import {
                 && snapshot.images.len() == 1
                 && matches!(&import.pictures[0].source, Source::Location(s) if s.starts_with("file:") || s.starts_with("cid:"))
             {
-                import.pictures[0].source = Source::Bytes(snapshot.images[0].clone());
+                import.pictures[0].source = Source::Clipboard(snapshot.images[0].clone());
             }
         } else {
             for bytes in snapshot.images {
-                let token = import.picture("图片", Source::Bytes(bytes));
+                let token = import.picture("图片", Source::Clipboard(bytes));
                 import.markdown.push_str(&format!("{token}\n\n"));
             }
             for path in snapshot.files.into_iter().filter(|p| supported_path(p)) {
@@ -844,6 +845,22 @@ fn bounded_read(reader: impl Read) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
+fn smaller_clipboard_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::{codecs::bmp::BmpDecoder, codecs::png::PngEncoder, DynamicImage, ImageDecoder};
+    if !bytes.starts_with(b"BM") {
+        return None;
+    }
+    let decoder = BmpDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    // Indexed or compressed BMPs can expand far beyond the clipboard payload.
+    if decoder.total_bytes() > MAX_IMAGE as u64 {
+        return None;
+    }
+    let image = DynamicImage::from_decoder(decoder).ok()?;
+    let mut png = Vec::new();
+    image.write_with_encoder(PngEncoder::new(&mut png)).ok()?;
+    (png.len() < bytes.len()).then_some(png)
+}
+
 fn load(
     source: &Source,
     client: &reqwest::blocking::Client,
@@ -852,9 +869,14 @@ fn load(
     image_timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let bytes = match source {
-        Source::Bytes(bytes) => {
+        Source::Clipboard(bytes) | Source::Bytes(bytes) => {
             if bytes.len() > MAX_IMAGE {
                 return Err("超过单张20 MiB限制".into());
+            }
+            if matches!(source, Source::Clipboard(_)) {
+                if let Some(png) = smaller_clipboard_png(bytes) {
+                    return Ok(png);
+                }
             }
             bytes.clone()
         }
@@ -1162,6 +1184,62 @@ fn rtf_images(rtf: &str) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_bmp_saves_lossless_png_and_reuses_attachment() {
+        let pixels = image::RgbImage::from_fn(1280, 720, |x, y| {
+            image::Rgb(if y < 48 {
+                [23, 42, 64]
+            } else if x < 240 {
+                [206, 220, 232]
+            } else if y % 28 < 4 && x < 950 {
+                [32, 36, 42]
+            } else {
+                [255; 3]
+            })
+        });
+        let mut bmp = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bmp, image::ImageFormat::Bmp).unwrap();
+        let bmp = bmp.into_inner();
+        let folder = tempfile::tempdir().unwrap();
+        let result = finish(
+            Snapshot {
+                images: vec![bmp.clone(), bmp.clone()],
+                ..Default::default()
+            },
+            &folder.path().join("screen.md"),
+        );
+        assert_eq!(result.failed, 0);
+        let files = fs::read_dir(folder.path().join("screen.assets"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(files.len(), 1);
+        let saved = fs::read(&files[0]).unwrap();
+        println!("BMP {} bytes, saved {} bytes", bmp.len(), saved.len());
+        assert_eq!(result.markdown.matches(".png").count(), 2);
+        assert_eq!(
+            image::guess_format(&saved).unwrap(),
+            image::ImageFormat::Png
+        );
+        assert!(saved.len() < bmp.len());
+        assert_eq!(image::load_from_memory(&saved).unwrap().to_rgb8(), pixels);
+        let original = folder.path().join("original.bmp");
+        fs::write(&original, &bmp).unwrap();
+        let copied = finish(
+            Snapshot {
+                files: vec![original],
+                ..Default::default()
+            },
+            &folder.path().join("files.md"),
+        );
+        assert!(copied.markdown.contains(".bmp"));
+        let file = fs::read_dir(folder.path().join("files.assets"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), bmp);
+    }
     fn png() -> Vec<u8> {
         base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap()
     }
