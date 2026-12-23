@@ -22,7 +22,7 @@ pub struct Resources {
     pub preserve_line_breaks: bool,
     generation: u64,
     document: Option<PathBuf>,
-    images: HashMap<String, (PathBuf, PathBuf)>,
+    images: HashMap<String, PathBuf>,
     links: HashMap<String, PathBuf>,
     html: String,
 }
@@ -84,9 +84,7 @@ impl Resources {
                     title,
                     id,
                 }) if !dest_url.starts_with('#') => {
-                    let destination = root
-                        .as_ref()
-                        .and_then(|root| local_document(root, &dest_url))
+                    let destination = local_reference(root.as_deref(), &dest_url)
                         .map(|path| {
                             let uri = link_tokens.entry(path.clone()).or_insert_with(|| {
                                 format!("/link/{}/{}", self.generation, self.links.len())
@@ -108,11 +106,9 @@ impl Resources {
                     title,
                     id,
                 }) => {
-                    let uri = root
-                        .as_ref()
-                        .and_then(|root| local_image(root, &dest_url))
-                        .map(|path| {
-                            let resource = (root.as_ref().unwrap().clone(), path);
+                    let uri = local_reference(root.as_deref(), &dest_url)
+                        .and_then(|path| local_image(&path))
+                        .map(|resource| {
                             let uri = image_tokens.entry(resource.clone()).or_insert_with(|| {
                                 format!("/image/{}/{}", self.generation, self.images.len())
                             }).clone();
@@ -171,34 +167,79 @@ impl Resources {
     }
 }
 
-fn local_document(root: &Path, reference: &str) -> Option<PathBuf> {
+// Resolve syntax only. Never probe linked files while rendering a document.
+fn local_reference(root: Option<&Path>, reference: &str) -> Option<PathBuf> {
     let reference = reference.split(['?', '#']).next()?;
-    let decoded = percent_encoding::percent_decode_str(reference)
+    let file_url = reference
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:///"));
+    let reference = if file_url { &reference[8..] } else { reference };
+    let value = percent_encoding::percent_decode_str(reference)
         .decode_utf8()
         .ok()?;
-    if decoded.contains(':') || decoded.starts_with(['/', '\\']) {
+    if value.is_empty() || value.starts_with(['/', '\\']) || value.chars().any(char::is_control) {
         return None;
     }
-    let relative = PathBuf::from(decoded.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if relative.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
+    let path = PathBuf::from(value.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if path.is_absolute() {
+        return (!value.get(2..)?.contains(':')).then_some(path);
+    }
+    if value.contains(':') || file_url {
+        return None;
+    }
+    Some(root?.join(path))
+}
+
+pub fn resolve_link(path: &Path) -> Result<PathBuf, String> {
+    let path = path
+        .canonicalize()
+        .map_err(|e| format!("无法打开链接 {}：{e}", path.display()))?;
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
+        if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
+    {
+        return Err("仅支持本地磁盘文件".into());
+    }
+    if !path.is_file() {
+        return Err("链接目标不是普通文件".into());
+    }
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if crate::file_tree::is_markdown_path(&path)
+        || matches!(
+            extension.as_str(),
+            "pdf"
+                | "txt"
+                | "csv"
+                | "doc"
+                | "docx"
+                | "xls"
+                | "xlsx"
+                | "ppt"
+                | "pptx"
+                | "jpg"
+                | "jpeg"
+                | "png"
+                | "gif"
+                | "bmp"
+                | "webp"
+                | "svg"
+                | "tif"
+                | "tiff"
+                | "mp3"
+                | "wav"
+                | "mp4"
+                | "mov"
+                | "mkv"
         )
-    }) {
-        return None;
+    {
+        Ok(path)
+    } else {
+        Err(format!("不支持打开此类型的文件：{}", path.display()))
     }
-    let path = root.join(relative).canonicalize().ok()?;
-    if !path.starts_with(root) || !path.is_file() {
-        return None;
-    }
-    matches!(
-        path.extension()?.to_str()?.to_ascii_lowercase().as_str(),
-        "md" | "markdown"
-    )
-    .then_some(path)
 }
 
 fn escape(text: &str) -> String {
@@ -208,29 +249,50 @@ fn escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn local_image(root: &Path, reference: &str) -> Option<PathBuf> {
-    let reference = reference.split(['?', '#']).next()?;
-    let decoded = percent_encoding::percent_decode_str(reference)
-        .decode_utf8()
-        .ok()?;
-    if decoded.contains(':') || decoded.starts_with(['/', '\\']) {
-        return None;
+#[cfg(windows)]
+fn local_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::{
+        Storage::FileSystem::GetDriveTypeW,
+        System::WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
+    };
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    let root = [letter as u16, b':' as u16, b'\\' as u16, 0];
+    // SAFETY: root is a live, null-terminated UTF-16 drive root.
+    matches!(
+        unsafe { GetDriveTypeW(root.as_ptr()) },
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_CDROM | DRIVE_RAMDISK
+    )
+}
+
+fn local_image(path: &Path) -> Option<PathBuf> {
+    image_type(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if !local_drive(path) {
+            return None;
+        }
+        // Inspect from the drive down so a junction cannot redirect an automatic read to UNC.
+        let mut current = PathBuf::new();
+        for component in path.components() {
+            current.push(component);
+            if matches!(component, std::path::Component::Normal(_))
+                && current.symlink_metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+            {
+                return None;
+            }
+        }
     }
-    let relative = PathBuf::from(decoded.replace('/', std::path::MAIN_SEPARATOR_STR));
-    if relative.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    }) {
-        return None;
-    }
-    let path = root.join(relative).canonicalize().ok()?;
-    if !path.starts_with(root) || image_type(&path).is_none() {
-        return None;
-    }
+    let path = path.canonicalize().ok()?;
+    image_type(&path)?;
     let meta = path.metadata().ok()?;
     (meta.is_file() && meta.len() <= MAX_IMAGE_BYTES).then_some(path)
 }
@@ -293,18 +355,13 @@ pub fn respond(
         }
         _ => {
             let state = resources.read().unwrap();
-            let image = state.images.get(path).and_then(|(root, p)| {
-                // Revalidate canonical confinement on every read (including changed symlinks).
-                let canonical = p.canonicalize().ok()?;
-                if !canonical.starts_with(root) {
-                    return None;
-                }
-                let metadata = canonical.metadata().ok()?;
-                if metadata.len() > MAX_IMAGE_BYTES {
+            let image = state.images.get(path).and_then(|p| {
+                // Recheck the registered target in case it was replaced since rendering.
+                if local_image(p)? != *p {
                     return None;
                 }
                 let mut data = Vec::new();
-                std::fs::File::open(&canonical)
+                std::fs::File::open(p)
                     .ok()?
                     .take(MAX_IMAGE_BYTES + 1)
                     .read_to_end(&mut data)
@@ -400,7 +457,81 @@ mod tests {
     }
 
     #[test]
-    fn only_document_images_and_markdown_links_receive_generation_tokens() {
+    fn links_resolve_on_click_and_parent_images_load() {
+        let folder = tempfile::tempdir().unwrap();
+        let docs = folder.path().join("docs");
+        std::fs::create_dir(&docs).unwrap();
+        let doc = docs.join("index.md");
+        let other = folder.path().join("other file.md");
+        let pdf = folder.path().join("note.PDF");
+        let exe = folder.path().join("bad.exe");
+        std::fs::write(&pdf, "").unwrap();
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(folder.path().join("outside.png"), "").unwrap();
+        let mut resources = Resources::default();
+        let html = resources.render(
+            "[other](../other%20file.md#section) [note](../note.PDF) ![image](../outside.png)",
+            Some(&doc),
+        );
+        assert!(html.contains("/link/1/0"));
+        assert_eq!(resources.image_count(), 1);
+        let target = resources.link_target("/link/1/0").unwrap();
+        assert!(resolve_link(&target).is_err());
+        std::fs::write(&other, "# Other").unwrap();
+        assert_eq!(
+            resolve_link(&target).unwrap(),
+            other.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resolve_link(&resources.link_target("/link/1/1").unwrap()).unwrap(),
+            pdf.canonicalize().unwrap()
+        );
+        assert!(resolve_link(&exe).is_err());
+        assert!(resolve_link(&docs).is_err());
+        for invalid in [
+            "//server/file.md",
+            "file://server/file.md",
+            "C:foo.md",
+            "file.txt:stream.md",
+            "https://example.org",
+        ] {
+            assert!(local_reference(Some(&docs), invalid).is_none());
+        }
+        #[cfg(windows)]
+        for absolute in [
+            other.to_str().unwrap().to_owned(),
+            url::Url::from_file_path(&other).unwrap().to_string(),
+        ] {
+            assert_eq!(local_reference(None, &absolute).unwrap(), other);
+        }
+    }
+
+    #[test]
+    fn local_images_recheck_size_and_reject_network_and_unknown_types() {
+        let folder = tempfile::tempdir().unwrap();
+        let image = folder.path().join("photo space.png");
+        std::fs::write(&image, b"image").unwrap();
+        std::fs::write(folder.path().join("bad.txt"), b"other").unwrap();
+        let resources = Arc::new(RwLock::new(Resources::default()));
+        let document = folder.path().join("doc.md");
+        let html = resources.write().unwrap().render(
+            "![ok](photo%20space.png) ![bad](bad.txt) ![net](https://example.org/a.png) ![unc](//server/share/a.png) ![unc](%5C%5Cserver%5Cshare%5Ca.png)",
+            Some(&document),
+        );
+        assert_eq!(resources.read().unwrap().image_count(), 1);
+        assert!(!html.contains("server"));
+        assert!(!html.contains("example.org"));
+        assert_eq!(respond(&resources, "/image/1/0").status(), 200);
+        std::fs::File::create(&image)
+            .unwrap()
+            .set_len(MAX_IMAGE_BYTES + 1)
+            .unwrap();
+        assert_eq!(respond(&resources, "/image/1/0").status(), 404);
+        assert!(local_image(&image).is_none());
+    }
+
+    #[test]
+    fn local_links_and_images_receive_generation_tokens() {
         let folder = tempfile::tempdir().unwrap();
         let document = folder.path().join("document.md");
         std::fs::write(&document, "# Document").unwrap();

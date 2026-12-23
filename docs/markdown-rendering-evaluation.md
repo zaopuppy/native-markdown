@@ -51,7 +51,7 @@ PoC 的真实 WebView2 自动化已验证内联 SVG（不是 `<img>`）、中文
 
 ## Phase C：实际实现与安全边界
 
-- `src/web_document.rs`：复用 pulldown-cmark，新增数学事件、章节容器、ammonia 清洗、安全 HTML 表格跨度；只给经过 canonicalize 的目录内图片和 Markdown 链接发放代际 token。文档切换使旧 token 失效；协议只服务固定内置资源和已登记图片，不把 URL 当文件路径。图片限制为单个 32 MiB 源文件，读取也有长度上限。
+- `src/web_document.rs`：复用 pulldown-cmark，新增数学事件、章节容器、ammonia 清洗、安全 HTML 表格跨度；本地图片和文件链接支持跨目录相对路径、盘符绝对路径和 file:/// 地址。渲染时只解析链接路径，点击时检查实际目标和类型。图片登记及读取时均检查本地盘、重解析点、文件格式和大小，路径规范化后复用同一图片的代际 token。文档切换使旧 token 失效；协议只服务固定内置资源和已登记图片，不把 URL 当文件路径。图片限制为单个 32 MiB 源文件，读取也有长度上限。
 - `src/web_preview.rs`：一个懒创建、重复使用的 Wry 子窗口，布局来自 GPUI canvas 的实际 bounds；校验 IPC 来源和消息长度。构造由异步任务调度，避开 render 和 NativeMarkdownApp 的可变借用；加载期间保持固定阅读区域。只接受固定快捷键、滚轮、已登记链接等消息，不存在任意文件读写、脚本求值或通用 invoke 命令。OS 拖放经单独 Rust 事件通道接入，网页不能伪造带路径的拖放事件。状态栏图片数读取预览登记的本地图片引用，不再误用原生图片加载计数。
 - `assets/web/reader.js` / `reader.css`：无框架，Mermaid 内联 SVG；Fit、5%–800% 图表缩放、Ctrl+滚轮、Pan 模式拖拽；正常模式保留选区；图片模态查看器；DOM 搜索与目录导航；公式和代码高亮按需加载，代码与图表按接近视口时处理。
 - Windows 必须在 GPUI 初始化前设置 `GPUI_DISABLE_DIRECT_COMPOSITION=true`，否则 DOM 已渲染但主窗口看起来是空白。实际窗口已复现并验证修复。原生菜单、窄窗口浮层和对话框出现时暂时隐藏 WebView，关闭后恢复，避免子 HWND 遮挡菜单。首次 WebView ready 后重试文件树扫描；原生查找快捷键显式转移系统焦点。

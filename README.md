@@ -130,7 +130,7 @@ The sidebar Refresh button refreshes the folder contents and reloads the current
 Your documents stay ordinary UTF-8 Markdown files. Mermaid, math, and code highlighting use bundled assets and work without a CDN.
 
 - Markdown HTML supports inline `style` attributes. Scripts, event handlers, embedded stylesheets, iframes, external diagram resources, and runtime Mermaid configuration are blocked.
-- Local images and Markdown document links must stay within the active document directory. Remote images are disabled.
+- Clicked Markdown links support relative paths (including ../), drive-letter paths and file:/// URLs. Markdown opens in the reader. Common attachments such as PDF, Office files and images open with the system default app. Scripts and executables are blocked. Embedded local images also support these paths, up to 32 MiB each. Automatic loading skips web URLs, UNC paths, mapped network drives and Windows reparse points (including symlinks and junctions).
 - Recent history holds up to **20 files and 20 explicitly opened folders**. It loads once at startup; displaying the list never scans directories or checks recorded paths.
 
 <details>

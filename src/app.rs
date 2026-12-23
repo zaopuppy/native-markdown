@@ -1095,7 +1095,20 @@ impl NativeMarkdownApp {
                     .as_str()
                     .and_then(|id| self.web_preview.as_ref()?.borrow().link_target(id));
                 if let Some(path) = path {
-                    self.request_document_action(DocumentAction::OpenTreePath(path), window, cx);
+                    match crate::web_document::resolve_link(&path) {
+                        Ok(path) if crate::file_tree::is_markdown_path(&path) => {
+                            self.request_document_action(
+                                DocumentAction::OpenTreePath(path),
+                                window,
+                                cx,
+                            );
+                        }
+                        Ok(path) => cx.open_with_system(&path),
+                        Err(message) => {
+                            self.set_notice(message, true);
+                            cx.notify();
+                        }
+                    }
                 }
             }
             Some("shortcut") => {
