@@ -36,7 +36,7 @@ Creating a new document keeps the current sidebar folder and expanded directorie
 
 ### Diagrams you can actually explore
 
-Mermaid diagrams render locally as SVG. Zoom into the details, fit the whole flow, or expand the diagram for a closer look. Switch between moving the diagram and selecting its labels—copying text stays useful even inside a chart.
+Mermaid diagrams render locally as SVG with a soft palette that follows the light or dark reader theme. Zoom into the details, fit the whole flow, or expand the diagram for a closer look. Switch between moving the diagram and selecting its labels—copying text stays useful even inside a chart.
 
 ![Detail of the expanded Mermaid viewer, with zoom, Fit, Move, and Select text controls](docs/screenshots/diagram-detail.png)
 

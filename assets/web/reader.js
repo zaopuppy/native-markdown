@@ -41,6 +41,37 @@ function button(label, action, tools) {
   const element = document.createElement('button'); element.type = 'button'; element.textContent = label;
   element.addEventListener('click', action); tools.append(element); return element;
 }
+function diagramTheme(dark) {
+  const ink = dark ? '#e8eaef' : '#222832';
+  const line = dark ? '#929ba8' : '#788493';
+  const canvas = getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim();
+  const primaryColor = dark ? '#23364d' : '#edf5ff';
+  const primaryBorderColor = dark ? '#537ba3' : '#acc9ea';
+  const secondaryColor = dark ? '#433655' : '#f4effc';
+  const secondaryBorderColor = dark ? '#896da5' : '#cdb9e8';
+  const tertiaryColor = dark ? '#1d4039' : '#e4f7ef';
+  const tertiaryBorderColor = dark ? '#458977' : '#97d5bd';
+  return {
+    theme: 'base', look: 'classic',
+    flowchart: {htmlLabels: false, rankSpacing: 42, nodeSpacing: 32, padding: 14},
+    themeVariables: {
+      darkMode: dark, background: canvas, fontFamily: 'Segoe UI, Microsoft YaHei UI, sans-serif',
+      primaryColor, primaryBorderColor, secondaryColor, secondaryBorderColor, tertiaryColor, tertiaryBorderColor,
+      primaryTextColor: ink, secondaryTextColor: ink, tertiaryTextColor: ink, textColor: ink,
+      lineColor: line, edgeLabelBackground: canvas, clusterBkg: tertiaryColor, clusterBorder: tertiaryBorderColor,
+      actorTextColor: ink, signalColor: line, signalTextColor: ink, noteBkgColor: secondaryColor,
+      noteTextColor: ink, noteBorderColor: secondaryBorderColor, taskTextColor: ink, taskTextOutsideColor: ink
+    },
+    // Keep explicit shape radii and author styles ahead of these defaults.
+    themeCSS: `
+      .node[id*="-flowchart-"] rect.basic:not([rx]) { rx: 10px; }
+      .node[id*="-flowchart-"] polygon.label-container { fill: ${secondaryColor}; stroke: ${secondaryBorderColor}; }
+      .node[id*="-flowchart-"] rect.basic[rx] { fill: ${tertiaryColor}; stroke: ${tertiaryBorderColor}; }
+      .flowchart-link.edge-thickness-normal { stroke-width: 1.35px; }
+      .edgeLabel { font-size: 13px; }
+    `
+  };
+}
 async function renderDiagram(box, job) {
   const {code,index} = job, began = performance.now(), requestedTheme = job.theme;
   const valid = () => box.isConnected && box.readerDiagram === job && state.theme?.id === requestedTheme;
@@ -52,7 +83,7 @@ async function renderDiagram(box, job) {
     await loadScript('mermaid');
     if (!valid()) return;
     mermaid.initialize({startOnLoad: false, securityLevel: 'strict', htmlLabels: false, maxTextSize: 262144, maxEdges: 1500,
-      suppressErrorRendering: true, flowchart: {htmlLabels: false}, theme: state.theme?.dark ? 'dark' : 'default'});
+      suppressErrorRendering: true, ...diagramTheme(!!state.theme?.dark)});
     // Mermaid may insert temporary markup. Keep that work outside the visible document.
     renderHost=document.createElement('div');
     Object.assign(renderHost.style,{position:'absolute',left:'-100000px',top:'0',width:`${box.clientWidth || 800}px`,visibility:'hidden'});
